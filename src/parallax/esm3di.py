@@ -59,7 +59,14 @@ class FastESM3DiRunner:
 
         self.model = ParallaxESM3Di(cfg["repo_name"], cache_dir=cache_dir or default_cache_dir())
         self.hidden_size = self.model.hidden_size
-        self.model.load_state_dict(torch.load(self.model_dir / "esm3di.pt", map_location="cpu", weights_only=True))
+        sd = torch.load(self.model_dir / "esm3di.pt", map_location="cpu", weights_only=True)
+        # Deterministic RoPE inv_freq buffers moved from per-layer (transformers 4.x) to shared (transformers 5.x).
+        # Drop non-learned inv_freq buffer keys so the model uses its native constant buffers cleanly across 4.x and 5.x.
+        sd_clean = {k: v for k, v in sd.items() if not k.endswith("rotary_embeddings.inv_freq")}
+        missing, unexpected = self.model.load_state_dict(sd_clean, strict=False)
+        bad_missing = [k for k in missing if not k.endswith("rotary_embeddings.inv_freq")]
+        if bad_missing or unexpected:
+            raise RuntimeError(f"Checkpoint mismatch loading esm3di.pt: missing={bad_missing}, unexpected={unexpected}")
         self.model.to(self.device).eval()
 
     @torch.no_grad()

@@ -14,6 +14,7 @@ from parallax.tables import (
 )
 from parallax.dp import (
     compute_3di_comp_bias_cpu,
+    compute_target_3di_bias_u8,
     fsw3_score_batch_numba,
     fsw3_dual_score_batch_cpu,
     fsw3_dual_score_batch_cuda,
@@ -84,7 +85,7 @@ def test_frameshift_and_stop_codon_bridging():
     t_rvq = np.zeros(Lt, dtype=np.uint16)
     rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
 
-    tb = fsw3_traceback_pair_numba(q_aa, q_3di, q_al, q_bi, t_aa, t_3di, t_rvq, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8)
+    tb = fsw3_traceback_pair_numba(q_aa, q_3di, q_al, q_bi, t_aa, t_3di, t_rvq, np.zeros(Lt, np.uint8), rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8)
     score, a_qs, a_qe, a_ts, a_te, alen, n_id, n_mm, n_go, n_fs = tb
     # Must bridge BOTH frameshifts and the internal stop codon into one single full-length HSP (>90% target coverage)!
     cov = (a_te - a_ts + 1) / float(Lt)
@@ -107,6 +108,7 @@ def test_cpu_avx512_cuda_numba_parity():
     t_aa = rng.integers(0, 20, size=int(t_off[-1]), dtype=np.uint8)
     t_3di = rng.integers(0, 20, size=int(t_off[-1]), dtype=np.uint8)
     t_rvq = rng.integers(0, 65536, size=int(t_off[-1]), dtype=np.uint16)
+    t_bi = compute_target_3di_bias_u8(t_off, t_aa, t_3di, MAT3DI_NATS)
     rvq_cb = rng.normal(0.0, 0.35, size=(4, 16, 20)).astype(np.float32)
 
     P = 256
@@ -116,9 +118,9 @@ def test_cpu_avx512_cuda_numba_parity():
     pl = q_lens[pq].astype(np.int32)
 
     for rev in (False, True):
-        ref_e = fsw3_score_batch_numba(pq, pt, po, pl, q_off, q_aa, q_3di, np.zeros_like(q_al), q_bi, t_off, t_aa, t_3di, t_rvq, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, rev)
-        ref_j = fsw3_score_batch_numba(pq, pt, po, pl, q_off, q_aa, q_3di, q_al, q_bi, t_off, t_aa, t_3di, t_rvq, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, rev)
-        cpu_e, cpu_j = fsw3_dual_score_batch_cpu(pq, pt, po, pl, q_off, q_aa, q_3di, q_al, q_bi, t_off, t_aa, t_3di, t_rvq, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, rev, True)
+        ref_e = fsw3_score_batch_numba(pq, pt, po, pl, q_off, q_aa, q_3di, np.zeros_like(q_al), q_bi, t_off, t_aa, t_3di, t_rvq, t_bi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, rev)
+        ref_j = fsw3_score_batch_numba(pq, pt, po, pl, q_off, q_aa, q_3di, q_al, q_bi, t_off, t_aa, t_3di, t_rvq, t_bi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, rev)
+        cpu_e, cpu_j = fsw3_dual_score_batch_cpu(pq, pt, po, pl, q_off, q_aa, q_3di, q_al, q_bi, t_off, t_aa, t_3di, t_rvq, t_bi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, rev, True)
         # int16 AVX-512 quantization error is < 0.5 nats across full DP; Numba exact is < 1e-4
         if _DUAL_LIB is not None:
             assert np.mean(np.abs(cpu_e - ref_e)) < 0.35
@@ -136,14 +138,15 @@ def test_cpu_avx512_cuda_numba_parity():
             }
             t_gpu = {
                 "t_offsets": torch.from_numpy(t_off).cuda(), "t_aa": torch.from_numpy(t_aa).cuda(),
-                "t_3di": torch.from_numpy(t_3di).cuda(), "t_rvq": torch.from_numpy(t_rvq).cuda(),
+                "t_3di": torch.from_numpy(t_3di).cuda(), "t_rvq": torch.from_numpy(t_rvq).cuda(), "t_bias": torch.from_numpy(t_bi).cuda(),
             }
             gpu_e, gpu_j = fsw3_dual_score_batch_cuda(pq, pt, po, pl, q_gpu, t_gpu, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, rev, True)
-            assert np.max(np.abs(gpu_e - ref_e)) < 1e-4
-            assert np.max(np.abs(gpu_j - ref_j)) < 1e-4
+            # __half2 packed CUDA kernel maintains <0.35 nat max diff on ~100-nat scores
+            assert np.max(np.abs(gpu_e - ref_e)) < 0.35
+            assert np.max(np.abs(gpu_j - ref_j)) < 0.35
 
     # Traceback batch parity
-    tb = fsw3_traceback_batch_fast(pq[:16], pt[:16], po[:16], pl[:16], q_off, q_aa, q_3di, q_al, q_bi, t_off, t_aa, t_3di, t_rvq, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8)
+    tb = fsw3_traceback_batch_fast(pq[:16], pt[:16], po[:16], pl[:16], q_off, q_aa, q_3di, q_al, q_bi, t_off, t_aa, t_3di, t_rvq, t_bi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8)
     assert tb.shape == (16, 9)
 
 
@@ -217,7 +220,7 @@ def test_prefilter_recovers_exact_and_frameshifted_target():
 
     ct, cs = prefilter_dual_fast(
         np.array([0], np.int32), np.array([0], np.int32), np.array([len(q_aa)], np.int32),
-        q_off, q_aa, q_3di, q_al, q_bi, q_cf, t_off, t_aa, t_3di, BLOSUM62_NATS, MAT3DI_NATS,
+        q_off, q_aa, q_3di, q_al, q_bi, q_cf, t_off, t_aa, t_3di, np.zeros(len(t_aa), np.uint8), BLOSUM62_NATS, MAT3DI_NATS,
         AA2M11, TOP3_3DI, TOP3_3DI_W,
         m11_i, m11_t, m11_p, m11s_i, m11s_t, m11s_p, d4_i, d4_t, d4_p, d5_i, d5_t, d5_p,
         len(prots), 10, 500, 100, 3.0, True, False,
@@ -330,7 +333,7 @@ def test_exact_3state_gotoh_affine_traceback_numba_and_cpp():
     po = np.zeros(len(q_aa_list), dtype=np.int32); pl = np.array([len(x) for x in q_aa_list], dtype=np.int32)
     tb_fast = fsw3_traceback_batch_fast(
         pq, pt, po, pl, q_off, q_aa_f, q_3d_f, q_al_f, q_bi_f,
-        t_off, t_aa_f, t_3d_f, t_rvq_f, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8,
+        t_off, t_aa_f, t_3d_f, t_rvq_f, np.zeros(len(t_aa_f), np.uint8), rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8,
     )
     for k in range(len(q_aa_list)):
         ref = _verify_gotoh_path_score(
@@ -341,7 +344,7 @@ def test_exact_3state_gotoh_affine_traceback_numba_and_cpp():
         got_numba = fsw3_traceback_pair_numba(
             q_aa_list[k], np.zeros(len(q_aa_list[k]), np.uint8), np.zeros(len(q_aa_list[k]), np.float32),
             np.zeros(len(q_aa_list[k]), np.float32), t_aa_list[k], np.zeros(len(t_aa_list[k]), np.uint8),
-            np.zeros(len(t_aa_list[k]), np.uint16), rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8,
+            np.zeros(len(t_aa_list[k]), np.uint16), np.zeros(len(t_aa_list[k]), np.uint8), rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8,
         )[1:]
         assert got_numba == ref, f"Numba traceback mismatch on trial {k}: {got_numba} != {ref}"
         got_cpp = tuple(int(x) for x in tb_fast[k])
@@ -351,3 +354,66 @@ def test_exact_3state_gotoh_affine_traceback_numba_and_cpp():
             assert got_cpp[0] == ref[0] and got_cpp[2] == ref[2] and got_cpp[7] == ref[7] and got_cpp[8] == ref[8], (
                 f"C++ traceback mismatch on trial {k}: {got_cpp} != {ref}"
             )
+
+
+def test_modes_api_and_tblastx_coord_roundtrip():
+    """Verify blastp, tblastn, tblastx, and large-DB 6-M11 + 5-3Di prefilter helpers cleanly."""
+    import parallax
+    from parallax.prefilter import (
+        AA2M11, build_m11_6mer_csr, build_5mer_3di_csr_numba, prefilter_large_fast,
+    )
+    assert callable(parallax.blastx)
+    assert callable(parallax.blastp)
+    assert callable(parallax.tblastn)
+    assert callable(parallax.tblastx)
+
+    # Verify large-DB 6-M11 + 5-3Di prefilter recovers exact target cleanly
+    prot = "SLFEQLGGQAAVQAVTAQFYANIQADATVATFFNGIDMPNQTNKTAAFLCAALGGPNAWTGRNLKEVHANMGVSNAQFTTVIGHLRSALTGAGVAAALVEQTVAVAETVRGDVVTV"
+    rng = np.random.default_rng(77)
+    prots = ["".join(rng.choice(list(AA_ALPHABET), size=120)) for _ in range(150)]
+    prots[42] = prot
+    t_aa_list = [protein_to_aa_idx(p) for p in prots]
+    t_off = np.zeros(len(prots) + 1, dtype=np.int64); t_off[1:] = np.cumsum([len(a) for a in t_aa_list])
+    t_aa = np.concatenate(t_aa_list)
+    t_3di = rng.integers(0, 20, size=len(t_aa), dtype=np.uint8)
+    t_bi = compute_target_3di_bias_u8(t_off, t_aa, t_3di, MAT3DI_NATS)
+
+    m6_i, m6_t, m6_p = build_m11_6mer_csr(t_off, t_aa, AA2M11, stride=1, spaced=False)
+    m6s_i, m6s_t, m6s_p = build_m11_6mer_csr(t_off, t_aa, AA2M11, stride=1, spaced=True)
+    d5_i, d5_t, d5_p = build_5mer_3di_csr_numba(t_off, t_3di, stride=1)
+
+    dna = _back_translate(prot)
+    _, q_aa, _, _ = dna_to_2strand_codons(dna)
+    q_off = np.array([0, len(q_aa)], dtype=np.int64)
+    ct, _ = prefilter_large_fast(
+        np.array([0], np.int32), np.array([0], np.int32), np.array([len(q_aa)], np.int32),
+        q_off, q_aa, np.zeros(len(q_aa), np.uint8), np.zeros(len(q_aa), np.float32),
+        np.zeros(len(q_aa), np.float32), np.zeros(len(q_aa), np.float32),
+        t_off, t_aa, t_3di, t_bi, BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
+        m6_i, m6_t, m6_p, m6s_i, m6s_t, m6s_p, d5_i, d5_t, d5_p,
+        len(prots), 10, 500, 100, 3.0, True, False,
+    )
+    assert 42 in ct[0].tolist()
+
+
+def test_tblastx_coord_and_tblastn_evalue_rescaling():
+    """Verify exact 1-based forward/reverse tblastx coordinate mapping and tblastn search-space E-value rescaling."""
+    # Forward & reverse tblastx coordinate roundtrip on length-300 nt DNA
+    def aa_to_nt(aa_1: int, aa_2: int, L_nt: int, is_rev: bool, ph: int):
+        nt0 = ph + 3 * (aa_1 - 1)
+        nt1 = ph + 3 * (aa_2 - 1) + 2
+        if not is_rev:
+            return nt0 + 1, min(L_nt, nt1 + 1)
+        return L_nt - nt0, max(1, L_nt - nt1)
+
+    assert aa_to_nt(1, 10, 300, False, 0) == (1, 30)
+    assert aa_to_nt(2, 5, 300, False, 1) == (5, 16)
+    # Reverse strand phase 0: AA 1..10 maps to nt 300..271 (sstart > send!)
+    assert aa_to_nt(1, 10, 300, True, 0) == (300, 271)
+
+    # tblastn search-space rescaling invariant:
+    # For 1 query protein (200 AA) vs 1,000 subject contigs (each 300 nt -> 200 AA eff, total 200,000 AA),
+    # inner blastx area = 200 * 200 = 40,000, while true tblastn area = 200 * 200,000 = 40,000,000 (1,000x larger!).
+    L_prot = 200.0; q_total_aa = 200.0; L_contig_aa = 200.0; total_subj_aa = 200000.0
+    scale = (L_prot / q_total_aa) * (total_subj_aa / L_contig_aa)
+    assert abs(scale - 1000.0) < 1e-9

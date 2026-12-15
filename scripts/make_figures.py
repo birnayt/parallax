@@ -25,6 +25,18 @@ def blind(name):
     d["parallax"] = d.pop(k); return d
 B1 = blind("blind1_scope40_251_disjoint_folds"); B2 = blind("blind2_chr3_rare_event_eves")
 B3 = blind("blind3_real_spombe_cds_1000"); B4 = blind("blind4_real_refseq_viral_500")
+BP = S["blastp_blind1"]; VER = S["version"]
+
+def _norm(d, ref=None):
+    """Fill fields that PARALLAX runs name differently or leave to the shared benchmark definition."""
+    d = dict(d)
+    if "top1_fp_rate" not in d and "top1_wrong_rate" in d: d["top1_fp_rate"] = d["top1_wrong_rate"]
+    for k in ("n_eve_pos", "n_contigs"):
+        if ref is not None and k not in d and k in ref: d[k] = ref[k]   # same benchmark set as the other tools
+    return d
+PX = {k: _norm(v, DEV["incumbents_eve_pure"]["diamond_ultra_fs15"] if k == "eve_pure" else None) for k, v in PX.items()}
+B1["parallax"] = {k: _norm(v) for k, v in B1["parallax"].items()}
+B2["parallax"] = _norm(B2["parallax"], B2["diamond_ultra_fs15"])
 
 NAVY, GOLD, GOLDINK = "#2E3B8E", "#E6A020", "#9A6200"
 C = {"parallax": NAVY, "parallax_8m": "#7C87C8", "diamond_ultra_fs15": GOLD, "diamond_ultra_sensitive": "#5F5F5F",
@@ -99,12 +111,12 @@ def fmt(v):
 
 # ---------------------------------------------------------------- Figure 1
 def fig1():
-    fig = plt.figure(figsize=(7.8, 8.6))
-    fig.text(0.012, 0.985, "PARALLAX finds remote homologs that amino-acid-only translated search misses, at lower throughput",
+    fig = plt.figure(figsize=(7.8, 10.7))
+    fig.text(0.012, 0.988, "PARALLAX finds remote homologs that amino-acid-only search misses, from DNA and from protein queries",
              fontsize=9.6, color="#111111", va="top", ha="left")
     fig.canvas.draw()
-    legend_row(fig, MAIN, 0.951, x0=0.012, names=SHORT)
-    gs = fig.add_gridspec(3, 1, height_ratios=[1, 1, 1.45], hspace=0.40, left=0.092, right=0.985, top=0.895, bottom=0.055)
+    legend_row(fig, MAIN, 0.961, x0=0.012, names=SHORT)
+    gs = fig.add_gridspec(4, 1, height_ratios=[1, 1, 1, 1.45], hspace=0.46, left=0.092, right=0.985, top=0.915, bottom=0.045)
     levels = [("sens1fp_family", "Family", 0.84), ("sens1fp_superfamily", "Superfamily", 0.54),
               ("sens1fp_twilight", "Twilight zone", 0.32), ("sens1fp_fold", "Fold", 0.0165)]
     dev = {k: INC[k]["scope40_full"] for k in MAIN[:-1]}; dev["parallax"] = PX["scope40_full"]
@@ -132,8 +144,39 @@ def fig1():
                 ax.set_ylabel("Sensitivity up to the\nfirst false positive")
                 ptitle(ax, letter, title, dx=-34)
             print(f"fig1{letter} {lab}: PARALLAX {p:.4f} best other {best_k} {best:.4f} ratio {ratio:.2f} diff {p-best:+.3f}")
-    sub = gs[2].subgridspec(1, 2, width_ratios=[1.12, 1], wspace=0.62)
-    # ---- C: sensitivity vs throughput
+    # ---- C: protein queries (blastp mode) on the same blind set
+    bpk = [("diamond_blastp_ultra", "diamond_ultra_sensitive"), ("mmseqs_blastp_s7.5", "mmseqs_s7.5"), ("parallax_blastp", "parallax")]
+    sub = gs[2].subgridspec(1, 5, wspace=0.42)
+    for j, (m, lab, ymax) in enumerate(levels):
+        ax = fig.add_subplot(sub[j])
+        vals = [BP[a][m] for a, _ in bpk]
+        ax.bar(range(3), vals, width=0.78, color=[C[c] for _, c in bpk], ec="none")
+        ymax = ymax * 1.27                       # headroom so the ratio note clears the three wide bars
+        ax.set_ylim(0, ymax); ax.set_xlim(-0.9, 2.9); ax.set_xticks([])
+        ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(4))
+        p = vals[2]; bi = int(np.argmax(vals[:2])); best = vals[bi]
+        ax.text(2, p + ymax * 0.015, fmt(p), ha="center", va="bottom", fontsize=6.8, color=NAVY, fontweight="bold")
+        ax.text(bi, best + ymax * 0.015, fmt(best), ha="center", va="bottom", fontsize=6.5, color=INK[bpk[bi][1]])
+        ratio = p / best; gain = f"{ratio:.1f}\u00d7" if ratio < 10 else f"{ratio:.0f}\u00d7"
+        ax.text(0.02, 0.97, lab, transform=ax.transAxes, fontsize=7.8, va="top", ha="left", color="#222222")
+        ax.text(0.02, 0.875, f"{gain} best other", transform=ax.transAxes, fontsize=6.8, va="top", ha="left", color=NAVY)
+        if j == 0:
+            ax.set_ylabel("Sensitivity up to the\nfirst false positive")
+            ptitle(ax, "C", f"Protein queries (blastp mode), same blind set, {BP['parallax_blastp']['n_queries']:,} queries: "
+                            "more sensitive and faster than DIAMOND blastp ultra-sensitive", dx=-34)
+        print(f"fig1C {lab}: PARALLAX blastp {p:.4f} best other {bpk[bi][0]} {best:.4f} ratio {ratio:.2f}; vs diamond {p / vals[0]:.2f}")
+    ax = fig.add_subplot(sub[4])
+    ts = [BP[a]["t_total_s"] for a, _ in bpk]; nqb = BP["parallax_blastp"]["n_queries"]
+    ax.bar(range(3), ts, width=0.78, color=[C[c] for _, c in bpk], ec="none")
+    for i, (t_, (_, c)) in enumerate(zip(ts, bpk)):
+        ax.text(i, t_ + 0.07, f"{t_:.2f}", ha="center", va="bottom", fontsize=6.8 if i == 2 else 6.5, color=INK[c], fontweight="bold" if i == 2 else "normal")
+    ax.set_ylim(0, 6.2); ax.set_xlim(-0.9, 2.9); ax.set_xticks([]); ax.set_yticks([0, 2, 4, 6])
+    ax.set_ylabel("Wall time (s), lower is better")
+    ax.text(0.02, 0.97, "Time", transform=ax.transAxes, fontsize=7.8, va="top", ha="left", color="#222222")
+    ax.text(0.02, 0.875, f"{ts[0] / ts[2]:.1f}\u00d7 faster than\nDIAMOND ({nqb / ts[2]:.0f} q/s)", transform=ax.transAxes, fontsize=6.8, va="top", ha="left", color=NAVY, linespacing=1.25)
+    print(f"fig1C time: parallax {ts[2]} s ({nqb / ts[2]:.1f} q/s) diamond {ts[0]} mmseqs {ts[1]} speedup vs diamond {ts[0] / ts[2]:.2f}")
+    sub = gs[3].subgridspec(1, 2, width_ratios=[1.12, 1], wspace=0.62)
+    # ---- D: sensitivity vs throughput
     ax = fig.add_subplot(sub[0])
     pts = {k: (v["scope40_full"]["q_per_s"], v["scope40_full"]["sens1fp_superfamily"]) for k, v in INC.items()}
     nq = PX["scope40_full"]["n_queries"]
@@ -150,25 +193,25 @@ def fig1():
     for k, (x, y) in pts.items():
         big = k.startswith("parallax")
         ax.scatter([x], [y], s=46 if big else 26, color=C[k], ec="white", lw=0.6, zorder=4, marker="D" if big else "o")
-    lab = {"parallax": (8, 0, "left", "PARALLAX"), "parallax_8m": (8, 0, "left", "PARALLAX-8M\n(smaller encoder)"),
+    lab = {"parallax": (8, 0, "left", f"PARALLAX {VER}\n{pts['parallax'][0]:.1f} queries/s"), "parallax_8m": (8, -2, "left", "PARALLAX-8M\n(smaller encoder,\nv0.1.0 run)"),
            "diamond_ultra_fs15": (-6, 4, "right", "DIAMOND ultra -F 15"), "diamond_ultra_sensitive": (7, -2, "left", "ultra"),
-           "diamond_very_sensitive": (0, 9, "center", "very-sensitive"), "diamond_sensitive": (-6, -6, "right", "sensitive"),
+           "diamond_very_sensitive": (7, -5, "left", "very-sens."), "diamond_sensitive": (-6, -6, "right", "sensitive"),
            "diamond_fast": (-7, 0, "right", "DIAMOND fast"), "mmseqs_s7.5": (-12, -17, "right", "MMseqs2 -s 7.5"),
            "mmseqs_s4.0": (-7, -2, "right", "MMseqs2 -s 4.0"), "ncbi_blastx": (-16, -7, "right", "NCBI blastx")}
     for k, (dx, dy, ha, t) in lab.items():
         ax.annotate(t, pts[k], xytext=(dx, dy), textcoords="offset points", ha=ha, va="center", fontsize=6.6,
                     color=INK[k], fontweight="bold" if k == "parallax" else "normal", path_effects=HALO, zorder=5)
-    ax.set_xscale("log"); ax.set_xlim(30, 3200); ax.set_ylim(0, 0.42)
+    ax.set_xscale("log"); ax.set_xlim(30, 3200); ax.set_ylim(0, 0.48)
     ax.set_xticks([30, 100, 300, 1000, 3000]); ax.set_xticklabels(["30", "100", "300", "1,000", "3,000"]); ax.minorticks_off()
     ax.set_xlabel("Queries per second (log scale) \u2192 faster"); ax.set_ylabel("Superfamily sensitivity")
-    ax.text(0.985, 0.985, "PARALLAX: one GPU + 32 cores, one setting\nOthers: 32 cores, one point per sensitivity tier",
+    ax.text(0.985, 0.985, "DNA queries, development set\nPARALLAX: one GPU + 32 cores, one setting\nOthers: 32 cores, one point per sensitivity tier",
             transform=ax.transAxes, ha="right", va="top", fontsize=6.4, color=GREYTXT, linespacing=1.35)
-    ptitle(ax, "C", "Above the amino-acid ceiling, but slower", dx=-34)
-    for k in pts: print(f"fig1C {k}: {pts[k][0]:.1f} q/s, SF {pts[k][1]:.4f}")
-    # ---- D: ablation strip
+    ptitle(ax, "D", "Above the amino-acid ceiling, but slower", dx=-34)
+    for k in pts: print(f"fig1D {k}: {pts[k][0]:.1f} q/s, SF {pts[k][1]:.4f}")
+    # ---- E: ablation strip (variant rows are the v0.1.0 ablation runs kept in the scorecard)
     rows = [("Sequence-profile channel only", ABL["ablation_evo_only"], "#A9B0DC"),
             ("+ structure-alphabet channel", ABL["ablation_sparse_csr_no_pooled_gemm"], "#6C78C0"),
-            ("+ pooled fold prefilter = PARALLAX", PX["scope40_full"], NAVY),
+            (f"+ pooled fold prefilter = PARALLAX {VER}", PX["scope40_full"], NAVY),
             None,
             ("PARALLAX-8M (smaller encoder)", ABL["ablation_esm8m_scope40"], "#7C87C8"),
             ("without reverse-target null", ABL["ablation_without_rev_target_null"], "#7C87C8"),
@@ -184,17 +227,18 @@ def fig1():
             ax.barh(y, r[1][m], height=0.66, color=r[2], ec="none")
             ax.text(r[1][m] + xmax * 0.02, y, f"{r[1][m]:.3f}", va="center", ha="left", fontsize=6.6,
                     color=NAVY if r[2] == NAVY else "#333333", fontweight="bold" if r[2] == NAVY else "normal", path_effects=HALO, zorder=5)
-            print(f"fig1D {r[0]} {lab_}: {r[1][m]:.4f}")
+            print(f"fig1E {r[0]} {lab_}: {r[1][m]:.4f}")
         ax.axvline(best_inc[m], color=GOLDINK, lw=0.8, ls=(0, (3, 2)), zorder=3)
         ax.set_xlim(0, xmax * 1.18); ax.set_ylim(-0.6, len(rows) - 0.4)
         ax.set_xticks([0, 0.25, 0.5] if xmax > 0.5 else [0, 0.2, 0.4]); ax.set_xlabel(f"{lab_} sensitivity")
         ax.set_yticks([y for y, _ in ys]); ax.set_yticklabels([t for _, t in ys] if j == 0 else []); ax.tick_params(axis="y", length=0)
         ax.spines["left"].set_visible(j == 0)
-        if j == 0:
+        if j == 1:
             ax.text(best_inc[m], 3.0, " best other tool", color=GOLDINK, fontsize=6.4, va="center", ha="left", path_effects=HALO)
-            ax.text(-0.02, 3.0, "Variants of the full method", transform=matplotlib.transforms.blended_transform_factory(ax.transAxes, ax.transData),
+        if j == 0:
+            ax.text(-0.02, 3.0, "Variants of the full method (v0.1.0 runs)", transform=matplotlib.transforms.blended_transform_factory(ax.transAxes, ax.transData),
                     ha="right", va="center", fontsize=6.6, color=GREYTXT, style="italic")
-            ptitle(ax, "D", "The structure channel supplies most of the gain", dx=-128)
+            ptitle(ax, "E", "The structure channel supplies most of the gain", dx=-140)
     save(fig, "fig1_remote_homology_pareto")
 
 # ---------------------------------------------------------------- Figure 2
@@ -336,7 +380,7 @@ def fig3():
     ax.text(1.0, 1.02, "False hits per Mb\ndevelop. / blind", transform=ax.transAxes, ha="right", va="bottom", fontsize=6.4, color=GREYTXT, linespacing=1.3)
     for i, k in enumerate(ROWS):
         y = len(ROWS) - 1 - i
-        ax.text(0.97, y, f"{devE[k]['fp_per_mb_at_1e5']:.1f} / {B2[k]['fp_per_mb_at_1e5']:.1f}", ha="right", va="center", fontsize=6.8,
+        ax.text(0.97, y, f"{devE[k]['fp_per_mb_at_1e5']:.2f} / {B2[k]['fp_per_mb_at_1e5']:.2f}", ha="right", va="center", fontsize=6.8,
                 color=NAVY if k == "parallax" else "#444444", fontweight="bold" if k == "parallax" else "normal")
     nd, nb = PX["eve_pure"], B2["parallax"]
     h = [Line2D([], [], marker="o", ls="none", mfc="white", mec="#444444", ms=4.6, mew=1.0,
@@ -384,7 +428,14 @@ def fig3():
     for j, (cat, lab) in enumerate(cats):
         ax = fig.add_subplot(sub[j])
         for i, k in enumerate(ROWS):
-            y = len(ROWS) - 1 - i; v = nul[k]["by_category"]["E<=1e-01"][cat]
+            y = len(ROWS) - 1 - i
+            if "by_category" not in nul[k]:      # run reported only the overall rate
+                if j == 0:
+                    o = nul[k]["overall"]["E<=1e-01"]
+                    fig.text(0.0005, y, f"{100 * o['fp_query_rate']:.2f}% overall ({o['n_fp_queries']} of {nul[k]['n_queries']:,}); not split by category",
+                             transform=ax.transData, fontsize=6.6, color=NAVY, fontweight="bold", va="center", ha="left", zorder=6)
+                continue
+            v = nul[k]["by_category"]["E<=1e-01"][cat]
             ax.barh(y, v, height=0.66, color=C[k], ec="none")
             ax.text(v + 0.002, y, "0" if v == 0 else f"{100 * v:.1f}%", va="center", ha="left", fontsize=6.6,
                     color=NAVY if k == "parallax" else "#333333", fontweight="bold" if k == "parallax" else "normal")
@@ -400,7 +451,7 @@ def fig3():
     # ---- D: symmetric folds
     gD = fig.add_gridspec(1, 2, left=0.085, right=0.985, top=0.215, bottom=0.045, wspace=0.26)
     sym = ABL["ablation_symmetric_folds"]
-    groups = [(f"{sym['n_sym_queries']} queries from symmetric folds (propellers, barrels, solenoids)", sym["with_layer3"], sym["without_layer3"]),
+    groups = [(f"{sym['n_sym_queries']} queries from symmetric folds (propellers, barrels, solenoids); v0.1.0 runs", sym["with_layer3"], sym["without_layer3"]),
               (f"All {PX['scope40_full']['n_queries']:,} development queries", PX["scope40_full"], ABL["ablation_without_rev_target_null"])]
     mets = [("sens1fp_family", "Family"), ("sens1fp_superfamily", "Superfamily"), ("sens1fp_twilight", "Twilight zone"), ("sens1fp_fold", "Fold")]
     for j, (title, w, wo) in enumerate(groups):
@@ -417,8 +468,8 @@ def fig3():
             ax.set_ylabel("Sensitivity up to the\nfirst false positive")
             ptitle(ax, "D", "The reversed-target check does not cost sensitivity on internally repetitive folds", dx=-36, up=20)
         else:
-            ax.text(0.99, 0.97, "with reversed-target check", transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color=NAVY)
-            ax.text(0.99, 0.88, "without", transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color="#5661A8")
+            ax.text(0.99, 0.97, f"with reversed-target check ({VER})", transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color=NAVY)
+            ax.text(0.99, 0.88, "without (v0.1.0 run)", transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color="#5661A8")
     save(fig, "fig3_eve_and_calibration")
 
 # ---------------------------------------------------------------- Figure 4
@@ -435,11 +486,12 @@ def fig4():
     TEAL, CRIM = "#2A9D8F", "#C0392B"
     fig = plt.figure(figsize=(7.8, 9.3))
     fig.text(0.012, 0.988, "How PARALLAX works, and what it costs at database scale", fontsize=9.6, color="#111111", va="top", ha="left")
+    fig.text(0.988, 0.986, f"PARALLAX {VER}: all code and weights MIT-licensed", fontsize=6.8, color=GREYTXT, va="top", ha="right")
     axw, axh = 0.976, 0.4235
     ax = fig.add_axes([0.012, 0.535, axw, axh]); H = 100 * (axh * 9.3) / (axw * 7.8)
     ax.set_xlim(0, 100); ax.set_ylim(0, H); ax.set_aspect("equal"); ax.axis("off")
     ax.text(0, H - 0.2, "A", fontsize=11.5, fontweight="bold", color="#111111", ha="left", va="top")
-    ax.text(3.2, H - 0.75, "One pipeline, one setting: from DNA read to scored protein hit", fontsize=8.3, color="#222222", ha="left", va="top")
+    ax.text(3.2, H - 0.75, "One pipeline, one setting, four modes (blastx, blastp, tblastn, tblastx): from query to scored protein hit", fontsize=8.3, color="#222222", ha="left", va="top")
     W, GAP, Y0, Y1 = 23.6, 1.85, 9.0, H - 4.6
     X = [0.0 + i * (W + GAP) for i in range(4)]
     for x in X:
@@ -531,13 +583,13 @@ def fig4():
     segs = [("Encode", t["t_encode_s"], "#A9B0DC"), ("Seed", t["t_prefilter_s"], "#7C87C8"), ("Align", t["t_dp_s"], "#4C59A8"),
             ("E-values and traceback", t["t_evalue_tb_s"], NAVY)]
     tot = sum(s[1] for s in segs); x = 0.0
-    ax.text(0, 6.6, f"Measured wall time by stage: {st['n_queries']:,} DNA queries against Swiss-Prot ({st['n_targets']:,} proteins), {st['wall_s']:.0f} s in total",
+    ax.text(0, 6.6, f"Measured wall time by stage: {st['n_queries']:,} DNA queries against Swiss-Prot ({st['n_targets']:,} proteins), {st['wall_s']:.1f} s in total = {st['q_per_s']:.1f} queries/s",
             fontsize=6.9, color="#222222", ha="left", va="center")
     for name, v, col in segs:
         w = 100 * v / tot
         ax.add_patch(Rectangle((x + 0.15, 1.0), w - 0.3, 3.4, fc=col, ec="none"))
         dark = col in (NAVY, "#4C59A8", "#7C87C8")
-        ax.text(x + w / 2, 2.7, f"{name}  {v:.0f} s", fontsize=6.6, color="white" if dark else "#111111", ha="center", va="center")
+        ax.text(x + w / 2, 2.7, f"{name}  {v:.1f} s", fontsize=6.6, color="white" if dark else "#111111", ha="center", va="center")
         print(f"fig4A stage {name}: {v} s ({100 * v / tot:.1f}%)"); x += w
     print("fig4A stage sum", tot, "wall", st["wall_s"])
     # ---- B: Swiss-Prot throughput
@@ -564,9 +616,10 @@ def fig4():
              f"Index: PARALLAX {st['index_mb'] / 1000:.2f} GB ({st['total_aa'] / 1e6:.1f} M residues, built in {st['build_s']:.0f} s);\n"
              f"DIAMOND database {DEV['incumbents']['index_times']['sprot_full']['diamond_db_mb'] / 1000:.2f} GB, built in {DEV['incumbents']['index_times']['sprot_full']['diamond_makedb_s']:.0f} s.",
              transform=axb.transAxes, fontsize=6.4, color=GREYTXT, va="top", ha="left", linespacing=1.35)
-    ptitle(axb, "B", "Swiss-Prot scale: between blastx and DIAMOND", dx=-110, up=27)
-    axb.annotate(f"{pq / nb['q_per_s']:.1f}\u00d7 NCBI blastx", (pq, len(rows) - 1 - rows.index("parallax")), xytext=(40, 0), textcoords="offset points",
-                 fontsize=6.6, color=NAVY, va="center", ha="left")
+    fsq = sp["diamond_ultra_fs15"]["q_per_s"]
+    ptitle(axb, "B", "Swiss-Prot scale: faster than DIAMOND's frameshift mode", dx=-110, up=27)
+    axb.annotate(f"{pq / fsq:.2f}\u00d7 -F 15 mode\n{pq / nb['q_per_s']:.1f}\u00d7 NCBI blastx", (pq, len(rows) - 1 - rows.index("parallax")), xytext=(36, 0), textcoords="offset points",
+                 fontsize=6.6, color=NAVY, va="center", ha="left", linespacing=1.3)
     print(f"fig4B ratio vs blastx {pq / nb['q_per_s']:.2f}; fs15/parallax {sp['diamond_ultra_fs15']['q_per_s'] / pq:.2f}")
     # ---- C: real genes
     rws = ["parallax", "diamond_ultra_fs15", "diamond_ultra_sensitive", "diamond_sensitive", "mmseqs_s7.5"]
@@ -580,7 +633,7 @@ def fig4():
             y = len(rws) - 1 - i
             if k == "parallax": a.axhspan(y - 0.5, y + 0.5, color="#EEF0FA", zorder=0)
             for d, off, mk in [(B3[k], 0.17, "o"), (B4[k], -0.17, "s")]:
-                v = d[m]
+                v = d[m] if m in d else d["t_total_s"]      # PARALLAX runs report wall time as t_total_s
                 if m == "discovery_rate_1e5":
                     lo, hi = wilson(v, d["n_queries"]); a.plot([lo, hi], [y + off] * 2, color=C[k], lw=1.1, zorder=2, solid_capstyle="butt")
                 a.scatter([v], [y + off], s=26, marker=mk, fc=C[k] if mk == "s" else "white", ec=C[k], lw=1.1, zorder=3)
@@ -589,7 +642,7 @@ def fig4():
         a.set_yticks(range(len(rws))); a.set_yticklabels([SHORT[k] for k in rws[::-1]] if j == 0 else []); a.tick_params(axis="y", length=0)
         if j == 0:
             a.get_yticklabels()[-1].set_fontweight("bold"); a.get_yticklabels()[-1].set_color(NAVY)
-            ptitle(a, "C", "Real genes, blind sets: no gain here", dx=-100, up=27)
+            ptitle(a, "C", "Real genes, blind sets: similar hit rate, faster than ultra", dx=-100, up=27)
     h = [Line2D([], [], marker="o", ls="none", mfc="white", mec="#444444", ms=4.4, mew=1.0, label=f"{B3['parallax']['n_queries']:,} fission-yeast genes"),
          Line2D([], [], marker="s", ls="none", mfc="#444444", mec="#444444", ms=4.2, mew=1.0, label=f"{B4['parallax']['n_queries']} viral genomes")]
     fig.legend(handles=h, loc="lower left", bbox_to_anchor=(x0 - 0.005, 0.440), ncol=2, fontsize=6.6, handletextpad=0.3, columnspacing=1.0, borderaxespad=0)

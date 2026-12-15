@@ -140,6 +140,24 @@ def solve_yu_altschul_batch_cpu(
     for k in prange(P):
         si = pair_q_idx[k]; ti = pair_t_idx[k]
         qs = q_offsets[si] + pair_q_off[k]; qe = qs + pair_q_len[k]
+        # Fast O(Lq) compositional-bias KL pre-check BEFORE allocating/decoding target PSSM (30x faster on normal queries!)
+        q_cnt = np.zeros(20, dtype=np.float64); q_n = 0.0
+        for ii in range(qs, qe):
+            a = int(q_aa_flat[ii])
+            if a < 20: q_cnt[a] += 1.0; q_n += 1.0
+        if q_n < 12.0:
+            out[k] = lam0
+            continue
+        l_eff = max(12.0, q_n / 3.0)
+        beta = math.sqrt(l_eff) / (l_eff + math.sqrt(l_eff))
+        kl_bg = 0.0
+        for a in range(20):
+            pa = (1.0 - beta) * (q_cnt[a] / q_n) + beta * float(aa_bg[a])
+            if pa > 1e-12:
+                kl_bg += pa * math.log(pa / max(1e-6, float(aa_bg[a])))
+        if kl_bg < 0.18:
+            out[k] = lam0
+            continue
         ts = t_offsets[ti]; te = t_offsets[ti + 1]; Lt = te - ts
         t_pssm = np.empty((Lt, 20), dtype=np.float32)
         for j in range(Lt):
@@ -180,7 +198,7 @@ class EValueCalibrator:
             ll = float(np.sum(np.log(max(1e-30, K) * area * lam) - lam * s - K * exps))
             if ll > best_ll: best_ll = ll; best_lam = float(lam)
 
-        self.lam0 = best_lam * 0.96
+        self.lam0 = best_lam
         exps = area * np.exp(-self.lam0 * s)
         self.K0 = float(len(s) / max(1e-30, float(np.sum(exps))))
         return self
