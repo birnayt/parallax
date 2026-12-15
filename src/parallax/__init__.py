@@ -4,7 +4,7 @@ from .engine import ParallaxIndex, ParallaxModels, index, search, calibrate_alp
 from .modes import blastp, tblastn, tblastx
 
 blastx = search
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = [
     "ParallaxIndex", "ParallaxModels", "index", "search",
     "blastx", "blastp", "tblastn", "tblastx", "calibrate_alp", "__version__",

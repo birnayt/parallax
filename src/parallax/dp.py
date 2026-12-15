@@ -329,6 +329,18 @@ if _CUDA_SO.exists() and torch.cuda.is_available():
             ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
         ]
         _CUDA_LIB.parallax_cuda_fsw3_dual.restype = ctypes.c_int
+        if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
+            _CUDA_LIB.parallax_cuda_fsw3_traceback.argtypes = [
+                ctypes.c_int32,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+                ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                ctypes.c_int32, ctypes.c_void_p,
+            ]
+            _CUDA_LIB.parallax_cuda_fsw3_traceback.restype = ctypes.c_int
     except OSError:
         _CUDA_LIB = None
 
@@ -382,6 +394,20 @@ def fsw3_dual_score_batch_cpu(
     return se, sj
 
 
+
+def _ensure_cuda_tables(rvq_cb: np.ndarray, b62: np.ndarray, m3di: np.ndarray):
+    global _CUDA_TABLES_KEY
+    rvq_T = np.ascontiguousarray(rvq_cb.transpose(2, 0, 1).reshape(20, 64), dtype=np.float32)
+    b62_T = np.ascontiguousarray(b62.T, dtype=np.float32)
+    m3di_c = np.ascontiguousarray(m3di, dtype=np.float32)
+    key = (rvq_T.tobytes(), b62_T.tobytes(), m3di_c.tobytes())
+    if _CUDA_TABLES_KEY != key:
+        err = _CUDA_LIB.parallax_cuda_upload_tables(rvq_T.ctypes.data, b62_T.ctypes.data, m3di_c.ctypes.data)
+        if err != 0:
+            raise RuntimeError(f"parallax_cuda_upload_tables failed with cudaError_t={err}")
+        _CUDA_TABLES_KEY = key
+
+
 def fsw3_dual_score_batch_cuda(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_gpu: dict, t_gpu: dict, rvq_cb: np.ndarray, b62: np.ndarray, m3di: np.ndarray,
@@ -393,15 +419,7 @@ def fsw3_dual_score_batch_cuda(
         return np.empty(0, dtype=np.float32), np.empty(0, dtype=np.float32)
     if go < ge:
         raise ValueError(f"CUDA warp_solve_E requires go >= ge, got go={go}, ge={ge}")
-    rvq_T = np.ascontiguousarray(rvq_cb.transpose(2, 0, 1).reshape(20, 64), dtype=np.float32)
-    b62_T = np.ascontiguousarray(b62.T, dtype=np.float32)
-    m3di_c = np.ascontiguousarray(m3di, dtype=np.float32)
-    key = (rvq_T.tobytes(), b62_T.tobytes(), m3di_c.tobytes())
-    if _CUDA_TABLES_KEY != key:
-        err = _CUDA_LIB.parallax_cuda_upload_tables(rvq_T.ctypes.data, b62_T.ctypes.data, m3di_c.ctypes.data)
-        if err != 0:
-            raise RuntimeError(f"parallax_cuda_upload_tables failed with cudaError_t={err}")
-        _CUDA_TABLES_KEY = key
+    _ensure_cuda_tables(rvq_cb, b62, m3di)
 
     dev = "cuda"
     g_pq = torch.from_numpy(np.ascontiguousarray(pair_q_idx, dtype=np.int32)).to(dev)
@@ -473,3 +491,86 @@ def fsw3_traceback_batch_fast(
         q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di, go, ge, fs, stop_pen,
     )
+
+
+def fsw3_traceback_batch_cuda(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_gpu: dict, t_gpu: dict, t_offsets_cpu: np.ndarray,
+    rvq_cb, b62, m3di, go, ge, fs, stop_pen, use_jnt: bool,
+    cpu_fallback_args: tuple | None = None,
+) -> np.ndarray:
+    """Exact float32 CUDA warp-shuffle 3-state Gotoh traceback (matches CPU to float32 tie-breaking) (chunked <= 384 MB HBM)."""
+    P = int(pair_q_idx.shape[0])
+    if P == 0:
+        return np.empty((0, 9), dtype=np.int32)
+    if _CUDA_LIB is None or not hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
+        assert cpu_fallback_args is not None
+        return fsw3_traceback_batch_fast(pair_q_idx, pair_t_idx, pair_q_off, pair_q_len, *cpu_fallback_args)
+    if go < ge:
+        raise ValueError(f"CUDA warp prefix-max requires go >= ge, got go={go}, ge={ge}")
+
+    _ensure_cuda_tables(rvq_cb, b62, m3di)
+    out_all = np.zeros((P, 9), dtype=np.int32)
+    t_lens = (t_offsets_cpu[pair_t_idx + 1] - t_offsets_cpu[pair_t_idx]).astype(np.int64)
+    cell_sizes = pair_q_len.astype(np.int64) * t_lens
+
+    MAX_CHUNK_BYTES = 384 * 1024 * 1024
+    huge_ids = np.nonzero(cell_sizes > MAX_CHUNK_BYTES)[0]
+    gpu_ids = np.nonzero(cell_sizes <= MAX_CHUNK_BYTES)[0]
+
+    if len(gpu_ids) > 0:
+        gpu_ids = gpu_ids[np.argsort(t_lens[gpu_ids])]
+        chunks = []
+        cur_start = 0; cur_bytes = 0
+        for idx_i in range(len(gpu_ids)):
+            sz = int(cell_sizes[gpu_ids[idx_i]])
+            if idx_i > cur_start and (cur_bytes + sz > MAX_CHUNK_BYTES or (idx_i - cur_start) >= 16384):
+                chunks.append(gpu_ids[cur_start:idx_i])
+                cur_start = idx_i; cur_bytes = sz
+            else:
+                cur_bytes += sz
+        if cur_start < len(gpu_ids):
+            chunks.append(gpu_ids[cur_start:])
+
+        tb_ptr = t_gpu["t_bias"].data_ptr() if t_gpu.get("t_bias") is not None else 0
+        for ch in chunks:
+            Pc = len(ch)
+            szs = cell_sizes[ch]
+            bt_off = np.zeros(Pc, dtype=np.int64)
+            if Pc > 1: bt_off[1:] = np.cumsum(szs[:-1])
+            tot_bt = max(1, int(bt_off[-1] + szs[-1]))
+
+            pq_t = torch.from_numpy(np.ascontiguousarray(pair_q_idx[ch], dtype=np.int32)).to("cuda", non_blocking=True)
+            pt_t = torch.from_numpy(np.ascontiguousarray(pair_t_idx[ch], dtype=np.int32)).to("cuda", non_blocking=True)
+            po_t = torch.from_numpy(np.ascontiguousarray(pair_q_off[ch], dtype=np.int32)).to("cuda", non_blocking=True)
+            pl_t = torch.from_numpy(np.ascontiguousarray(pair_q_len[ch], dtype=np.int32)).to("cuda", non_blocking=True)
+            bo_t = torch.from_numpy(bt_off).to("cuda", non_blocking=True)
+
+            max_lq = max(16, int(pair_q_len[ch].max()))
+            n_blocks = min(1024, max(1, (Pc + 7) // 8))
+            bnd_buf = torch.empty((n_blocks * 8, max_lq, 2), dtype=torch.float32, device="cuda")
+            bt_buf = torch.empty(tot_bt, dtype=torch.uint8, device="cuda")
+            out_t = torch.empty((Pc, 9), dtype=torch.int32, device="cuda")
+
+            err = _CUDA_LIB.parallax_cuda_fsw3_traceback(
+                Pc, pq_t.data_ptr(), pt_t.data_ptr(), po_t.data_ptr(), pl_t.data_ptr(),
+                bo_t.data_ptr(),
+                q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
+                q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
+                t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(),
+                t_gpu["t_rvq"].data_ptr(), tb_ptr,
+                bnd_buf.data_ptr(), max_lq, n_blocks, bt_buf.data_ptr(),
+                float(go), float(ge), float(fs), float(stop_pen),
+                1 if use_jnt else 0, out_t.data_ptr(),
+            )
+            if err != 0:
+                raise RuntimeError(f"CUDA traceback kernel launch failed with cudaError_t={err}")
+            out_all[ch] = out_t.cpu().numpy()
+
+    if len(huge_ids) > 0:
+        if cpu_fallback_args is None:
+            raise ValueError(f"{len(huge_ids)} pair(s) exceed 384 MB CUDA traceback buffer and cpu_fallback_args is None")
+        out_all[huge_ids] = fsw3_traceback_batch_fast(
+            pair_q_idx[huge_ids], pair_t_idx[huge_ids], pair_q_off[huge_ids], pair_q_len[huge_ids], *cpu_fallback_args
+        )
+    return out_all

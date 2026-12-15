@@ -417,3 +417,185 @@ class EValueCalibrator:
             lam0=d["lam0"], K0=d["K0"], edge_len=d.get("edge_len", 0.0),
             fs_pen=d.get("fs_pen", 4.2), h_entropy=d.get("h_entropy", BLOSUM62_REL_ENTROPY_NATS),
         )
+
+
+import ctypes as _ctypes
+from pathlib import Path as _Path
+
+_EV_CPP_LIB = None
+_EV_SO = _Path(__file__).with_name("libparallax_fast.so")
+if _EV_SO.exists():
+    try:
+        _lib = _ctypes.CDLL(str(_EV_SO))
+        if hasattr(_lib, "solve_yu_altschul_batch_cpp") and hasattr(_lib, "solve_joint_product_mgf_ya_cpp"):
+            _lib.solve_yu_altschul_batch_cpp.argtypes = [
+                _ctypes.c_int32,
+                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_float, _ctypes.c_int32, _ctypes.c_void_p,
+            ]
+            _lib.solve_yu_altschul_batch_cpp.restype = None
+            _lib.solve_joint_product_mgf_ya_cpp.argtypes = [
+                _ctypes.c_int32,
+                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_void_p,
+            ]
+            _lib.solve_joint_product_mgf_ya_cpp.restype = None
+            _EV_CPP_LIB = _lib
+    except OSError:
+        _EV_CPP_LIB = None
+
+
+def solve_yu_altschul_batch_fast(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
+    rvq_cb, b62, aa_bg, lam0: float, is_protein: bool = False,
+) -> np.ndarray:
+    P = int(pair_q_idx.shape[0])
+    if P == 0:
+        return np.empty(0, dtype=np.float32)
+    if _EV_CPP_LIB is not None:
+        pq = np.ascontiguousarray(pair_q_idx, dtype=np.int32)
+        pt = np.ascontiguousarray(pair_t_idx, dtype=np.int32)
+        po = np.ascontiguousarray(pair_q_off, dtype=np.int32)
+        pl = np.ascontiguousarray(pair_q_len, dtype=np.int32)
+        qo = np.ascontiguousarray(q_offsets, dtype=np.int64)
+        qa = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
+        to = np.ascontiguousarray(t_offsets, dtype=np.int64)
+        ta = np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
+        tr = np.ascontiguousarray(t_rvq_flat, dtype=np.uint16)
+        rc = np.ascontiguousarray(rvq_cb, dtype=np.float32)
+        b2 = np.ascontiguousarray(b62, dtype=np.float32)
+        bg = np.ascontiguousarray(aa_bg, dtype=np.float32)
+        out = np.empty(P, dtype=np.float32)
+        _EV_CPP_LIB.solve_yu_altschul_batch_cpp(
+            P, pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
+            qo.ctypes.data, qa.ctypes.data, to.ctypes.data, ta.ctypes.data, tr.ctypes.data,
+            rc.ctypes.data, b2.ctypes.data, bg.ctypes.data,
+            float(lam0), 1 if is_protein else 0, out.ctypes.data,
+        )
+        return out
+    return solve_yu_altschul_batch_cpu(
+        pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+        q_offsets, q_aa_flat, t_offsets, t_aa_flat, t_rvq_flat,
+        rvq_cb, b62, aa_bg, lam0, is_protein,
+    )
+
+
+def solve_joint_product_mgf_ya_fast(
+    pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+    q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+    t_offsets, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
+) -> np.ndarray:
+    P = int(pair_q_idx.shape[0])
+    if P == 0:
+        return np.empty(0, dtype=np.float32)
+    if _EV_CPP_LIB is not None:
+        pq = np.ascontiguousarray(pair_q_idx, dtype=np.int32)
+        pt = np.ascontiguousarray(pair_t_idx, dtype=np.int32)
+        po = np.ascontiguousarray(pair_q_off, dtype=np.int32)
+        pl = np.ascontiguousarray(pair_q_len, dtype=np.int32)
+        qo = np.ascontiguousarray(q_offsets, dtype=np.int64)
+        qa = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
+        q3 = np.ascontiguousarray(q_3di_flat, dtype=np.uint8)
+        qal = np.ascontiguousarray(q_alpha_flat, dtype=np.float32)
+        qbi = np.ascontiguousarray(q_bias_flat, dtype=np.float32)
+        to = np.ascontiguousarray(t_offsets, dtype=np.int64)
+        t3 = np.ascontiguousarray(t_3di_flat, dtype=np.uint8)
+        tb_c = np.ascontiguousarray(t_bias_flat, dtype=np.uint8) if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else None
+        tb_ptr = tb_c.ctypes.data if tb_c is not None else 0
+        b2 = np.ascontiguousarray(b62, dtype=np.float32)
+        m3 = np.ascontiguousarray(m3di, dtype=np.float32)
+        bga = np.ascontiguousarray(aa_bg_f64, dtype=np.float64)
+        bg3 = np.ascontiguousarray(bg3_f64, dtype=np.float64)
+        out = np.empty(P, dtype=np.float32)
+        _EV_CPP_LIB.solve_joint_product_mgf_ya_cpp(
+            P, pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
+            qo.ctypes.data, qa.ctypes.data, q3.ctypes.data, qal.ctypes.data, qbi.ctypes.data,
+            to.ctypes.data, t3.ctypes.data, tb_ptr,
+            b2.ctypes.data, m3.ctypes.data, bga.ctypes.data, bg3.ctypes.data, out.ctypes.data,
+        )
+        return out
+    return solve_joint_product_mgf_ya_batch(
+        pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
+        q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+        t_offsets, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
+    )
+
+
+@njit(parallel=True, cache=True)
+def score_survivors_batch_numba(
+    nom_idx: np.ndarray,
+    pair_q: np.ndarray,
+    pair_t: np.ndarray,
+    pair_len: np.ndarray,
+    q_nt_lens: np.ndarray,
+    t_offsets: np.ndarray,
+    sc_evo: np.ndarray,
+    sc_jnt: np.ndarray,
+    rev_evo_s: np.ndarray,
+    rev_jnt_s: np.ndarray,
+    tau_per_strand: np.ndarray,
+    lam_ya_ratio: np.ndarray,
+    lam_3d_ratio: np.ndarray,
+    areas_e: np.ndarray,
+    areas_j: np.ndarray,
+    lam_e: float, K_e: float, h_e: float,
+    lam_j: float, K_j: float, h_j: float,
+    db_n_targets: int,
+    use_joint: bool,
+    is_protein: bool,
+):
+    """Parallel Numba batch E-value & bitscore reduction across all surviving hits (zero Python loop!)."""
+    M = nom_idx.shape[0]
+    out_ev = np.empty(M, dtype=np.float64)
+    out_bits = np.empty(M, dtype=np.float32)
+    out_ch_j = np.zeros(M, dtype=np.uint8)
+    bonf = 2.0 if use_joint else 1.0
+    bit_pen = 1.0 if use_joint else 0.0
+    inv_ln2 = 1.0 / math.log(2.0)
+    log_ln2 = math.log(math.log(2.0))
+    log_Ke = math.log(max(1e-30, K_e))
+    log_Kj = math.log(max(1e-30, K_j))
+
+    for ii in prange(M):
+        k = int(nom_idx[ii])
+        si = int(pair_q[k])
+        qi = si if is_protein else (si >> 1)
+        ti = int(pair_t[k])
+        t_len = float(t_offsets[ti + 1] - t_offsets[ti])
+        q_len_rev = float(q_nt_lens[qi])
+        tau = float(tau_per_strand[si])
+        inv_sq = 1.0 / math.sqrt(max(1.0, tau))
+        yr = float(lam_ya_ratio[ii])
+
+        # Evo channel
+        ae_pair = edge_corrected_area(q_len_rev, t_len, 1, K_e, h_e, is_protein)
+        mu_re = max(0.0, (math.log(max(1e-12, K_e * ae_pair)) - log_ln2) / lam_e)
+        sc_e_c = max(0.0, float(sc_evo[k]) - max(0.0, float(rev_evo_s[ii]) - mu_re))
+        le_f = min(lam_e * inv_sq, lam_e * yr)
+        ex_e = le_f * sc_e_c
+        ev_e = 0.0 if ex_e > 700.0 else (bonf * K_e * areas_e[qi] * math.exp(-ex_e))
+        b_e = max(0.0, (ex_e - log_Ke) * inv_ln2 - bit_pen)
+
+        if use_joint:
+            y3 = float(lam_3d_ratio[ii])
+            aj_pair = edge_corrected_area(q_len_rev, t_len, 1, K_j, h_j, is_protein)
+            mu_rj = max(0.0, (math.log(max(1e-12, K_j * aj_pair)) - log_ln2) / lam_j)
+            sc_j_c = max(0.0, float(sc_jnt[k]) - max(0.0, float(rev_jnt_s[ii]) - mu_rj))
+            lj_f = min(lam_j * inv_sq, lam_j * min(yr, y3))
+            ex_j = lj_f * sc_j_c
+            ev_j = 0.0 if ex_j > 700.0 else (bonf * K_j * areas_j[qi] * math.exp(-ex_j))
+            b_j = max(0.0, (ex_j - log_Kj) * inv_ln2 - bit_pen)
+            if ev_j < ev_e or (ev_j == ev_e and b_j > b_e):
+                out_ev[ii] = ev_j; out_bits[ii] = b_j; out_ch_j[ii] = 1
+            else:
+                out_ev[ii] = ev_e; out_bits[ii] = b_e; out_ch_j[ii] = 0
+        else:
+            out_ev[ii] = ev_e; out_bits[ii] = b_e; out_ch_j[ii] = 0
+    return out_ev, out_bits, out_ch_j

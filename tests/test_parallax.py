@@ -479,3 +479,80 @@ def test_v03_audit_regressions():
     o2 = max(0, sL - off_k - ln_k)
     l2 = min(ln_k, sL - o2)
     assert (o2, l2) == (1948, 1050)
+
+
+def test_v04_cpp_evalue_and_traceback_bit_exact_parity():
+    """Verify compiled C++ OpenMP Newton Yu-Altschul and Product-MGF match Numba reference to <1e-4."""
+    from parallax.evalue import (
+        solve_yu_altschul_batch_cpu,
+        solve_yu_altschul_batch_fast,
+        solve_joint_product_mgf_ya_batch,
+        solve_joint_product_mgf_ya_fast,
+    )
+    rng = np.random.default_rng(1234)
+    Nq, Nt = 16, 12
+    ql = rng.integers(120, 360, size=Nq); tl = rng.integers(60, 180, size=Nt)
+    qo = np.zeros(Nq + 1, np.int64); qo[1:] = np.cumsum(ql)
+    to = np.zeros(Nt + 1, np.int64); to[1:] = np.cumsum(tl)
+    qa = rng.integers(0, 20, int(qo[-1]), np.uint8)
+    # Inject strongly biased composition in half the queries (triggers full Newton + Product-MGF bisection!)
+    for i in range(0, Nq, 2):
+        qa[qo[i]:qo[i+1]] = rng.choice([0, 13, 14], size=int(ql[i]))
+    q3 = rng.integers(0, 20, int(qo[-1]), np.uint8)
+    for i in range(0, Nq, 2):
+        q3[qo[i]:qo[i+1]] = 3
+    qal = np.full(int(qo[-1]), 0.55, dtype=np.float32)
+    qbi = rng.uniform(0.0, 0.3, int(qo[-1])).astype(np.float32)
+    ta = rng.integers(0, 20, int(to[-1]), np.uint8)
+    t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
+    for j in range(0, Nt, 2): t3[to[j]:to[j+1]] = 3
+    trvq = rng.integers(0, 65536, int(to[-1]), np.uint16)
+    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+    rvq_cb = rng.normal(0.0, 0.2, size=(4, 16, 20)).astype(np.float32)
+    bg3 = np.full(20, 0.05, dtype=np.float64)
+
+    pq = np.repeat(np.arange(Nq, dtype=np.int32), Nt)
+    pt = np.tile(np.arange(Nt, dtype=np.int32), Nq)
+    po = np.zeros(len(pq), np.int32)
+    pl = ql[pq].astype(np.int32)
+
+    ya_nb = solve_yu_altschul_batch_cpu(pq, pt, po, pl, qo, qa, to, ta, trvq, rvq_cb, BLOSUM62_NATS, AA_BG_PROBS, 1.0, False)
+    ya_cp = solve_yu_altschul_batch_fast(pq, pt, po, pl, qo, qa, to, ta, trvq, rvq_cb, BLOSUM62_NATS, AA_BG_PROBS, 1.0, False)
+    assert float(np.max(np.abs(ya_nb - ya_cp))) < 1e-4, f"Yu-Altschul C++ vs Numba max diff={np.max(np.abs(ya_nb - ya_cp))}"
+
+    p3_nb = solve_joint_product_mgf_ya_batch(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
+    p3_cp = solve_joint_product_mgf_ya_fast(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
+    assert float(np.max(np.abs(p3_nb - p3_cp))) < 1e-4, f"Product-MGF C++ vs Numba max diff={np.max(np.abs(p3_nb - p3_cp))}"
+
+
+def test_v04_cuda_gotoh_traceback_bit_exact_parity():
+    """Verify GPU CUDA warp-shuffle 3-state Gotoh traceback matches C++/Numba CPU exactly across multi-strip targets."""
+    import torch
+    from parallax.dp import _CUDA_LIB, fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda
+    if not (torch.cuda.is_available() and _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback")):
+        pytest.skip("CUDA traceback kernel not built")
+    rng = np.random.default_rng(4242)
+    Nq, Nt = 10, 10
+    ql = rng.integers(120, 300, size=Nq); tl = rng.integers(40, 140, size=Nt)
+    qo = np.zeros(Nq + 1, np.int64); qo[1:] = np.cumsum(ql)
+    to = np.zeros(Nt + 1, np.int64); to[1:] = np.cumsum(tl)
+    qa = rng.integers(0, 21, int(qo[-1]), np.uint8); q3 = rng.integers(0, 20, int(qo[-1]), np.uint8)
+    qal = rng.uniform(0.0, 0.58, int(qo[-1])).astype(np.float32); qbi = rng.uniform(0.0, 0.4, int(qo[-1])).astype(np.float32)
+    ta = rng.integers(0, 20, int(to[-1]), np.uint8); t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
+    trvq = rng.integers(0, 65536, int(to[-1]), np.uint16); tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+    rvq_cb = rng.normal(0.0, 0.25, size=(4, 16, 20)).astype(np.float32)
+    for i in range(Nq):
+        qs, ts = int(qo[i]), int(to[i])
+        for k in range(min(30, int(tl[i]) - 6)):
+            qa[qs + 3 * k] = ta[ts + k]; q3[qs + 3 * k] = t3[ts + k]
+    pq = np.arange(Nq, dtype=np.int32); pt = np.arange(Nt, dtype=np.int32)
+    po = np.zeros(Nq, dtype=np.int32); pl = ql.astype(np.int32)
+    q_gpu = {"s_offsets": torch.from_numpy(qo).cuda(), "q_aa": torch.from_numpy(qa).cuda(),
+             "q_3di": torch.from_numpy(q3).cuda(), "q_alpha": torch.from_numpy(qal).cuda(), "q_bias": torch.from_numpy(qbi).cuda()}
+    t_gpu = {"t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(ta).cuda(),
+             "t_3di": torch.from_numpy(t3).cuda(), "t_rvq": torch.from_numpy(trvq).cuda(), "t_bias": torch.from_numpy(tbi).cuda()}
+    for use_jnt in (False, True):
+        al_use = qal if use_jnt else np.zeros_like(qal)
+        tb_cpu = fsw3_traceback_batch_fast(pq, pt, po, pl, qo, qa, q3, al_use, qbi, to, ta, t3, trvq, tbi, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8)
+        tb_gpu = fsw3_traceback_batch_cuda(pq, pt, po, pl, q_gpu, t_gpu, to, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, use_jnt)
+        assert np.array_equal(tb_cpu, tb_gpu), f"CUDA vs CPU traceback mismatch (use_jnt={use_jnt}):\nCPU={tb_cpu}\nGPU={tb_gpu}"

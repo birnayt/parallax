@@ -19,9 +19,10 @@ from .dp import (
     fsw3_dual_score_batch_cpu,
     fsw3_dual_score_batch_cuda,
     fsw3_traceback_batch_fast,
+    fsw3_traceback_batch_cuda,
     _CUDA_LIB,
 )
-from .evalue import edge_corrected_area, compute_tau_batch_cpu, solve_yu_altschul_batch_cpu, solve_joint_product_mgf_ya_batch
+from .evalue import edge_corrected_area, compute_tau_batch_cpu, solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast, score_survivors_batch_numba
 from .engine import ParallaxIndex, ParallaxModels, index, search, read_sequences, _frame_coding_stats
 
 
@@ -198,11 +199,11 @@ def blastp(
                 idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_rvq, idx.t_bias,
                 models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs_prot, stop_prot, True, use_joint_channel,
             )
-        lam_ya_ratio = solve_yu_altschul_batch_cpu(
+        lam_ya_ratio = solve_yu_altschul_batch_fast(
             pair_q[nom_idx], pair_t[nom_idx], pair_off[nom_idx], pair_len[nom_idx], s_offsets, q_aa_flat,
             idx.t_offsets, idx.t_aa, idx.t_rvq, models.rvq_cb, BLOSUM62_NATS, models.aa_bg, 1.0, True,
         )
-        lam_3d_ratio = solve_joint_product_mgf_ya_batch(
+        lam_3d_ratio = solve_joint_product_mgf_ya_fast(
             pair_q[nom_idx], pair_t[nom_idx], pair_off[nom_idx], pair_len[nom_idx],
             s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
             idx.t_offsets, idx.t_3di, idx.t_bias, BLOSUM62_NATS, MAT3DI_NATS,
@@ -210,19 +211,19 @@ def blastp(
         ) if use_joint_channel else np.ones(len(nom_idx), dtype=np.float32)
 
     per_q_best = [{} for _ in range(Nq)]
-    for ii in range(len(nom_idx)):
-        k = int(nom_idx[ii]); qi = int(pair_q[k]); ti = int(pair_t[k])
-        t_len = int(idx.t_offsets[ti + 1] - idx.t_offsets[ti])
-        q_aa_l = int(q_aa_lens[qi]); tau = float(tau_per_q[qi]); yr = float(lam_ya_ratio[ii]); y3 = float(lam_3d_ratio[ii])
-        ev_e, b_e = cal_evo.compute_evalue(float(sc_evo[k]), q_aa_l, idx.total_aa, tau, cal_evo.lam0 * yr, float(rev_evo[ii]), t_len, idx.n_targets, True)
-        ev_e *= bonf; b_e = max(0.0, b_e - (1.0 if use_joint_channel else 0.0))
-        if use_joint_channel:
-            ev_j, b_j = cal_joint.compute_evalue(float(sc_jnt[k]), q_aa_l, idx.total_aa, tau, cal_joint.lam0 * min(yr, y3), float(rev_jnt[ii]), t_len, idx.n_targets, True)
-            ev_j *= bonf; b_j = max(0.0, b_j - 1.0)
-            ev, bits, ch_j = (ev_j, b_j, True) if (ev_j < ev_e or (ev_j == ev_e and b_j > b_e)) else (ev_e, b_e, False)
-        else:
-            ev, bits, ch_j = ev_e, b_e, False
-        if ev <= evalue:
+    if len(nom_idx) > 0:
+        ev_arr, bits_arr, chj_arr = score_survivors_batch_numba(
+            nom_idx, pair_q, pair_t, pair_len, q_aa_lens, idx.t_offsets,
+            sc_evo, sc_jnt, rev_evo, rev_jnt, tau_per_q, lam_ya_ratio, lam_3d_ratio,
+            areas_e, areas_j,
+            cal_evo.lam0, cal_evo.K0, cal_evo.h_entropy,
+            cal_joint.lam0, cal_joint.K0, cal_joint.h_entropy,
+            idx.n_targets, use_joint_channel, True,
+        )
+        pass_i = np.nonzero(ev_arr <= evalue)[0]
+        for ii in pass_i:
+            k = int(nom_idx[ii]); qi = int(pair_q[k]); ti = int(pair_t[k])
+            ev = float(ev_arr[ii]); bits = float(bits_arr[ii]); ch_j = bool(chj_arr[ii])
             prev = per_q_best[qi].get(ti)
             if prev is None or (ev < prev[0]) or (ev == prev[0] and bits > prev[1]):
                 per_q_best[qi][ti] = (ev, bits, k, ch_j)
@@ -239,17 +240,21 @@ def blastp(
         tb_all = np.zeros((len(fin_meta), 9), dtype=np.int32)
         if evo_rows:
             fk = np.array([fin_meta[i][4] for i in evo_rows], dtype=np.int32)
-            tb_e = fsw3_traceback_batch_fast(
-                pair_q[fk], pair_t[fk], pair_off[fk], pair_len[fk], s_offsets, q_aa_flat, q_3di_flat, q_alpha_zero, q_bias,
-                idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_rvq, idx.t_bias, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs_prot, stop_prot,
-            )
+            fb_e = (s_offsets, q_aa_flat, q_3di_flat, q_alpha_zero, q_bias,
+                    idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_rvq, idx.t_bias, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs_prot, stop_prot)
+            if use_cuda_dp and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
+                tb_e = fsw3_traceback_batch_cuda(pair_q[fk], pair_t[fk], pair_off[fk], pair_len[fk], q_gpu, t_gpu, idx.t_offsets, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs_prot, stop_prot, False, fb_e)
+            else:
+                tb_e = fsw3_traceback_batch_fast(pair_q[fk], pair_t[fk], pair_off[fk], pair_len[fk], *fb_e)
             for li, oi in enumerate(evo_rows): tb_all[oi] = tb_e[li]
         if jnt_rows:
             fk = np.array([fin_meta[i][4] for i in jnt_rows], dtype=np.int32)
-            tb_j = fsw3_traceback_batch_fast(
-                pair_q[fk], pair_t[fk], pair_off[fk], pair_len[fk], s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
-                idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_rvq, idx.t_bias, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs_prot, stop_prot,
-            )
+            fb_j = (s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
+                    idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_rvq, idx.t_bias, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs_prot, stop_prot)
+            if use_cuda_dp and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
+                tb_j = fsw3_traceback_batch_cuda(pair_q[fk], pair_t[fk], pair_off[fk], pair_len[fk], q_gpu, t_gpu, idx.t_offsets, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs_prot, stop_prot, True, fb_j)
+            else:
+                tb_j = fsw3_traceback_batch_fast(pair_q[fk], pair_t[fk], pair_off[fk], pair_len[fk], *fb_j)
             for li, oi in enumerate(jnt_rows): tb_all[oi] = tb_j[li]
         for ri, (qi, ti, ev, bits, _, _) in enumerate(fin_meta):
             a_qs, a_qe, a_ts, a_te, alen, n_id, n_mm, n_go, _ = tb_all[ri]
