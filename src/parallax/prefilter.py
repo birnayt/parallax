@@ -1,4 +1,4 @@
-"""PARALLAX v0.2 Dual-Alphabet Prefilter:
+"""PARALLAX v0.3 Dual-Alphabet Prefilter:
   - Standard DBs (<= 50k proteins): Murphy-11 5-AA (`11111` + `110111`) + 4-3Di (`1111` + `11011` + top-1 neighbor)
   - Large DBs (> 50k proteins, e.g. 571k Swiss-Prot): high-specificity Murphy-11 6-AA (`111111` + `1101111`, 1.77M buckets)
     + 5-3Di (`11111`, 3.20M buckets) -> 11x-20x shorter posting lists, zero abundant-family starvation!

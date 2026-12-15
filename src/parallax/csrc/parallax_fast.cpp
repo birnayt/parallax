@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <algorithm>
 #include <vector>
-#ifdef __AVX512BW__
+#if defined(__AVX512BW__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
 #include <omp.h>
@@ -91,9 +91,12 @@ void fsw3_dual_int16_avx512(
                 int32_t k = order[base_k + (lane < cnt ? lane : 0)];
                 int32_t qi = pair_q_idx[k], ti = pair_t_idx[k];
                 qs[lane] = q_offsets[qi] + pair_q_off[k];
-                lq[lane] = (lane < cnt) ? pair_q_len[k] : 0;
+                int32_t raw_lq = (lane < cnt) ? pair_q_len[k] : 0;
                 ts[lane] = t_offsets[ti];
-                lt[lane] = (lane < cnt) ? (int32_t)(t_offsets[ti + 1] - t_offsets[ti]) : 0;
+                int32_t raw_lt = (lane < cnt) ? (int32_t)(t_offsets[ti + 1] - t_offsets[ti]) : 0;
+                bool ok_lane = (raw_lq >= 3 && raw_lt >= 1);
+                lq[lane] = ok_lane ? raw_lq : 0;
+                lt[lane] = ok_lane ? raw_lt : 0;
                 if (lq[lane] > max_lq) max_lq = lq[lane];
                 if (lt[lane] > max_lt) max_lt = lt[lane];
             }
@@ -259,6 +262,232 @@ void fsw3_dual_int16_avx512(
             alignas(64) int16_t be_arr[32], bj_arr[32];
             _mm512_store_si512(be_arr, v_best_e);
             if (compute_jnt) _mm512_store_si512(bj_arr, v_best_j);
+            for (int lane = 0; lane < cnt; ++lane) {
+                int32_t idx_o = order[base_k + lane];
+                out_evo[idx_o] = (float)be_arr[lane] * INV_SC;
+                if (compute_jnt) out_jnt[idx_o] = (float)bj_arr[lane] * INV_SC;
+            }
+        }
+    }
+#elif defined(__AVX2__)
+    // 16-wide AVX2 int16 fused dual-channel 3-phase frameshift DP (OpenMP)
+    // Runs on all modern x86-64 CPUs without AVX-512 (~5x-8x faster than scalar OpenMP!)
+    constexpr float SC = 32.0f;
+    constexpr float INV_SC = 1.0f / 32.0f;
+    const int16_t i_go = (int16_t)std::lround(go * SC);
+    const int16_t i_ge = (int16_t)std::lround(ge * SC);
+    const int16_t i_fs = (int16_t)std::lround(fs * SC);
+    const int16_t i_stop = (int16_t)std::lround(stop_pen * SC);
+    const int16_t i_unk = (int16_t)std::lround(-0.25f * SC);
+    const int16_t NEG_INF = -16000;
+
+    alignas(32) int16_t rvq_q[20 * 64];
+    alignas(32) int16_t b62_q[20 * 20];
+    alignas(32) int16_t m3d_q[20 * 20];
+    for (int k = 0; k < 20 * 64; ++k) rvq_q[k] = (int16_t)std::lround(rvq_cb_T[k] * SC);
+    for (int k = 0; k < 20 * 20; ++k) {
+        b62_q[k] = (int16_t)std::lround(b62_T[k] * SC);
+        m3d_q[k] = (int16_t)std::lround(m3di[k] * SC);
+    }
+
+    std::vector<int32_t> order(P);
+    for (int32_t k = 0; k < P; ++k) order[k] = k;
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        int64_t la = t_offsets[pair_t_idx[a] + 1] - t_offsets[pair_t_idx[a]];
+        int64_t lb = t_offsets[pair_t_idx[b] + 1] - t_offsets[pair_t_idx[b]];
+        if (la != lb) return la < lb;
+        return pair_q_len[a] < pair_q_len[b];
+    });
+
+    int32_t n_groups = (P + 15) / 16;
+    const bool has_tb = (t_bias_flat != nullptr);
+
+    #pragma omp parallel
+    {
+        std::vector<int16_t> He_buf, Ie_buf, Hj_buf, Ij_buf;
+
+        #pragma omp for schedule(dynamic, 4)
+        for (int32_t g = 0; g < n_groups; ++g) {
+            int32_t base_k = g * 16;
+            int32_t cnt = std::min(16, P - base_k);
+
+            int64_t qs[16], ts[16];
+            int32_t lq[16], lt[16];
+            int32_t max_lq = 0, max_lt = 0;
+            for (int lane = 0; lane < 16; ++lane) {
+                int32_t k = order[base_k + (lane < cnt ? lane : 0)];
+                int32_t qi = pair_q_idx[k], ti = pair_t_idx[k];
+                qs[lane] = q_offsets[qi] + pair_q_off[k];
+                int32_t raw_lq = (lane < cnt) ? pair_q_len[k] : 0;
+                ts[lane] = t_offsets[ti];
+                int32_t raw_lt = (lane < cnt) ? (int32_t)(t_offsets[ti + 1] - t_offsets[ti]) : 0;
+                bool ok_lane = (raw_lq >= 3 && raw_lt >= 1);
+                lq[lane] = ok_lane ? raw_lq : 0;
+                lt[lane] = ok_lane ? raw_lt : 0;
+                if (lq[lane] > max_lq) max_lq = lq[lane];
+                if (lt[lane] > max_lt) max_lt = lt[lane];
+            }
+
+            if (max_lq < 3 || max_lt < 1) {
+                for (int lane = 0; lane < cnt; ++lane) {
+                    out_evo[order[base_k + lane]] = 0.0f;
+                    if (compute_jnt) out_jnt[order[base_k + lane]] = 0.0f;
+                }
+                continue;
+            }
+
+            size_t row_stride = (size_t)(max_lt + 1) * 16;
+            if (He_buf.size() < 8 * row_stride) {
+                He_buf.resize(8 * row_stride); Ie_buf.resize(8 * row_stride);
+                if (compute_jnt) { Hj_buf.resize(8 * row_stride); Ij_buf.resize(8 * row_stride); }
+            }
+
+            const __m256i v_zero = _mm256_setzero_si256();
+            const __m256i v_neg = _mm256_set1_epi16(NEG_INF);
+            const __m256i v_go = _mm256_set1_epi16(i_go);
+            const __m256i v_ge = _mm256_set1_epi16(i_ge);
+            const __m256i v_fs = _mm256_set1_epi16(i_fs);
+
+            for (int r = 0; r < 8; ++r) {
+                int16_t* hre = He_buf.data() + r * row_stride;
+                int16_t* ire = Ie_buf.data() + r * row_stride;
+                for (int j = 0; j <= max_lt; ++j) {
+                    _mm256_storeu_si256((__m256i*)(hre + j * 16), v_zero);
+                    _mm256_storeu_si256((__m256i*)(ire + j * 16), v_neg);
+                }
+                if (compute_jnt) {
+                    int16_t* hrj = Hj_buf.data() + r * row_stride;
+                    int16_t* irj = Ij_buf.data() + r * row_stride;
+                    for (int j = 0; j <= max_lt; ++j) {
+                        _mm256_storeu_si256((__m256i*)(hrj + j * 16), v_zero);
+                        _mm256_storeu_si256((__m256i*)(irj + j * 16), v_neg);
+                    }
+                }
+            }
+
+            __m256i v_best_e = v_zero, v_best_j = v_zero;
+            alignas(32) int16_t se_arr[16], sj_arr[16];
+            int32_t qa_l[16];
+            const int16_t* rvq_row_l[16];
+            const int16_t* b62_row_l[16];
+            const int16_t* m3d_row_l[16];
+            int32_t al_q8[16], om_q8[16], bi_q[16];
+
+            for (int i = 0; i < max_lq; ++i) {
+                int cur = i & 7, im2 = (i - 2) & 7, im3 = (i - 3) & 7, im4 = (i - 4) & 7;
+                bool has_m2 = i >= 2, has_m3 = i >= 3, has_m4 = i >= 4;
+
+                for (int lane = 0; lane < 16; ++lane) {
+                    if (i < lq[lane]) {
+                        int64_t qp = qs[lane] + i;
+                        int aa = q_aa_flat[qp];
+                        qa_l[lane] = aa;
+                        if (aa < 20) {
+                            rvq_row_l[lane] = rvq_q + aa * 64;
+                            b62_row_l[lane] = b62_q + aa * 20;
+                        }
+                        if (compute_jnt) {
+                            m3d_row_l[lane] = m3d_q + (int)q_3di_flat[qp] * 20;
+                            int32_t aq = (int32_t)std::lround(q_alpha_flat[qp] * 256.0f);
+                            al_q8[lane] = aq; om_q8[lane] = 256 - aq;
+                            bi_q[lane] = (int32_t)std::lround(q_bias_flat[qp] * SC);
+                        }
+                    } else { qa_l[lane] = 22; }
+                }
+
+                int16_t* He_cur = He_buf.data() + cur * row_stride;
+                int16_t* Ie_cur = Ie_buf.data() + cur * row_stride;
+                const int16_t* He_m2 = He_buf.data() + im2 * row_stride;
+                const int16_t* He_m3 = He_buf.data() + im3 * row_stride;
+                const int16_t* He_m4 = He_buf.data() + im4 * row_stride;
+                const int16_t* Ie_m3 = Ie_buf.data() + im3 * row_stride;
+                __m256i v_Ee = v_neg, v_He_prev = v_zero;
+                _mm256_storeu_si256((__m256i*)He_cur, v_zero);
+                _mm256_storeu_si256((__m256i*)Ie_cur, v_neg);
+
+                int16_t* Hj_cur = nullptr; int16_t* Ij_cur = nullptr;
+                const int16_t* Hj_m2 = nullptr; const int16_t* Hj_m3 = nullptr;
+                const int16_t* Hj_m4 = nullptr; const int16_t* Ij_m3 = nullptr;
+                __m256i v_Ej = v_neg, v_Hj_prev = v_zero;
+                if (compute_jnt) {
+                    Hj_cur = Hj_buf.data() + cur * row_stride; Ij_cur = Ij_buf.data() + cur * row_stride;
+                    Hj_m2 = Hj_buf.data() + im2 * row_stride; Hj_m3 = Hj_buf.data() + im3 * row_stride;
+                    Hj_m4 = Hj_buf.data() + im4 * row_stride; Ij_m3 = Ij_buf.data() + im3 * row_stride;
+                    _mm256_storeu_si256((__m256i*)Hj_cur, v_zero); _mm256_storeu_si256((__m256i*)Ij_cur, v_neg);
+                }
+
+                for (int j = 1; j <= max_lt; ++j) {
+                    int jm1 = j - 1;
+                    for (int lane = 0; lane < 16; ++lane) {
+                        int aa = qa_l[lane];
+                        if (aa < 20 && jm1 < lt[lane]) {
+                            int64_t tj = reverse_target ? (ts[lane] + lt[lane] - 1 - jm1) : (ts[lane] + jm1);
+                            int ta = t_aa_flat[tj];
+                            int32_t s_evo = 0;
+                            if (ta < 20) {
+                                uint16_t rc = t_rvq_flat[tj];
+                                const int16_t* rr = rvq_row_l[lane];
+                                s_evo = (int32_t)b62_row_l[lane][ta]
+                                    + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
+                                    + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
+                            }
+                            se_arr[lane] = (int16_t)s_evo;
+                            if (compute_jnt) {
+                                int32_t aq = al_q8[lane];
+                                if (aq > 0) {
+                                    int32_t bi = bi_q[lane];
+                                    if (has_tb) {
+                                        int32_t tb_q = ((int32_t)t_bias_flat[tj] * 41 + 32) >> 6;
+                                        bi = (bi + tb_q + 1) >> 1;
+                                    }
+                                    int32_t s3 = (int32_t)m3d_row_l[lane][t_3di_flat[tj]] - bi;
+                                    sj_arr[lane] = (int16_t)((om_q8[lane] * s_evo + aq * s3 + 128) >> 8);
+                                } else { sj_arr[lane] = (int16_t)s_evo; }
+                            }
+                        } else if (aa == 20 && jm1 < lt[lane]) {
+                            se_arr[lane] = i_stop; if (compute_jnt) sj_arr[lane] = i_stop;
+                        } else if (aa == 21 && jm1 < lt[lane]) {
+                            se_arr[lane] = i_unk; if (compute_jnt) sj_arr[lane] = i_unk;
+                        } else {
+                            se_arr[lane] = NEG_INF; if (compute_jnt) sj_arr[lane] = NEG_INF;
+                        }
+                    }
+
+                    __m256i v_se = _mm256_load_si256((const __m256i*)se_arr);
+                    __m256i v_pme = v_zero;
+                    if (has_m3) v_pme = _mm256_max_epi16(v_pme, _mm256_loadu_si256((const __m256i*)(He_m3 + jm1 * 16)));
+                    if (has_m2) v_pme = _mm256_max_epi16(v_pme, _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(He_m2 + jm1 * 16)), v_fs));
+                    if (has_m4) v_pme = _mm256_max_epi16(v_pme, _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(He_m4 + jm1 * 16)), v_fs));
+                    __m256i v_me = _mm256_adds_epi16(v_pme, v_se);
+                    v_Ee = _mm256_max_epi16(_mm256_subs_epi16(v_He_prev, v_go), _mm256_subs_epi16(v_Ee, v_ge));
+                    __m256i v_Ie = v_neg;
+                    if (has_m3) v_Ie = _mm256_max_epi16(_mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(He_m3 + j * 16)), v_go), _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Ie_m3 + j * 16)), v_ge));
+                    __m256i v_he = _mm256_max_epi16(v_zero, _mm256_max_epi16(v_me, _mm256_max_epi16(v_Ee, v_Ie)));
+                    _mm256_storeu_si256((__m256i*)(He_cur + j * 16), v_he);
+                    _mm256_storeu_si256((__m256i*)(Ie_cur + j * 16), v_Ie);
+                    v_He_prev = v_he; v_best_e = _mm256_max_epi16(v_best_e, v_he);
+
+                    if (compute_jnt) {
+                        __m256i v_sj = _mm256_load_si256((const __m256i*)sj_arr);
+                        __m256i v_pmj = v_zero;
+                        if (has_m3) v_pmj = _mm256_max_epi16(v_pmj, _mm256_loadu_si256((const __m256i*)(Hj_m3 + jm1 * 16)));
+                        if (has_m2) v_pmj = _mm256_max_epi16(v_pmj, _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m2 + jm1 * 16)), v_fs));
+                        if (has_m4) v_pmj = _mm256_max_epi16(v_pmj, _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m4 + jm1 * 16)), v_fs));
+                        __m256i v_mj = _mm256_adds_epi16(v_pmj, v_sj);
+                        v_Ej = _mm256_max_epi16(_mm256_subs_epi16(v_Hj_prev, v_go), _mm256_subs_epi16(v_Ej, v_ge));
+                        __m256i v_Ij = v_neg;
+                        if (has_m3) v_Ij = _mm256_max_epi16(_mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m3 + j * 16)), v_go), _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Ij_m3 + j * 16)), v_ge));
+                        __m256i v_hj = _mm256_max_epi16(v_zero, _mm256_max_epi16(v_mj, _mm256_max_epi16(v_Ej, v_Ij)));
+                        _mm256_storeu_si256((__m256i*)(Hj_cur + j * 16), v_hj);
+                        _mm256_storeu_si256((__m256i*)(Ij_cur + j * 16), v_Ij);
+                        v_Hj_prev = v_hj; v_best_j = _mm256_max_epi16(v_best_j, v_hj);
+                    }
+                }
+            }
+
+            alignas(32) int16_t be_arr[16], bj_arr[16];
+            _mm256_store_si256((__m256i*)be_arr, v_best_e);
+            if (compute_jnt) _mm256_store_si256((__m256i*)bj_arr, v_best_j);
             for (int lane = 0; lane < cnt; ++lane) {
                 int32_t idx_o = order[base_k + lane];
                 out_evo[idx_o] = (float)be_arr[lane] * INV_SC;

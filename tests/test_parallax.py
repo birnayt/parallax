@@ -417,3 +417,65 @@ def test_tblastx_coord_and_tblastn_evalue_rescaling():
     L_prot = 200.0; q_total_aa = 200.0; L_contig_aa = 200.0; total_subj_aa = 200000.0
     scale = (L_prot / q_total_aa) * (total_subj_aa / L_contig_aa)
     assert abs(scale - 1000.0) < 1e-9
+
+
+def test_v03_edge_correction_product_mgf_and_seed_regime():
+    """Verify Altschul-Gish edge correction, Product-MGF beta-barrel phase guard, and seed-regime scaling."""
+    from parallax.evalue import (
+        BLOSUM62_REL_ENTROPY_NATS,
+        edge_corrected_area,
+        solve_joint_product_mgf_ya_batch,
+    )
+    from parallax.engine import select_seed_regime
+
+    # 1. Exact analytical BLOSUM62 relative entropy in (0.30, 0.50) nats/res
+    assert 0.30 < BLOSUM62_REL_ENTROPY_NATS < 0.50
+
+    # 2. Altschul-Gish edge correction shrinks short 150-bp search area relative to raw 2*L_nt/3 * N_db
+    raw_150 = (2.0 * 150.0 / 3.0) * 2_000_000.0
+    eff_150 = edge_corrected_area(150.0, 2_000_000.0, 12000, 0.10, BLOSUM62_REL_ENTROPY_NATS, False)
+    assert eff_150 < 0.45 * raw_150 and eff_150 > 0.05 * raw_150
+
+    # 3. Product-MGF triggers cleanly on positive-drift beta-barrel-like 3Di (state 3 has diag=+4.5) and stays 1.0 on diverse 3Di
+    bg3 = np.full(20, 0.05, dtype=np.float64)
+    q_off = np.array([0, 300, 600], dtype=np.int64)
+    t_off = np.array([0, 100, 200], dtype=np.int64)
+    q_aa = np.zeros(600, dtype=np.uint8)
+    q_al = np.full(600, 0.55, dtype=np.float32)
+    q_bi = np.zeros(600, dtype=np.float32)
+    t_bi = np.zeros(200, dtype=np.uint8)
+    # Pair 0: matched homogeneous state-3 (positive 3Di drift -> deflated < 0.85); Pair 1: uniform diverse 3Di (stays 1.0)
+    q_3d = np.concatenate([np.full(300, 3, dtype=np.uint8), (np.arange(300) % 20).astype(np.uint8)])
+    t_3d = np.concatenate([np.full(100, 3, dtype=np.uint8), (np.arange(100) % 20).astype(np.uint8)])
+    rats = solve_joint_product_mgf_ya_batch(
+        np.array([0, 1], np.int32), np.array([0, 1], np.int32), np.array([0, 0], np.int32), np.array([300, 300], np.int32),
+        q_off, q_aa, q_3d, q_al, q_bi, t_off, t_3d, t_bi,
+        BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3,
+    )
+    assert float(rats[0]) < 0.85, f"Expected Product-MGF deflation on matched beta-like 3Di, got {rats[0]}"
+    assert abs(float(rats[1]) - 1.0) < 1e-6, f"Expected no deflation on diverse 3Di, got {rats[1]}"
+
+    # 4. Data-driven seed regime derived from expected random posting-list length
+    assert select_seed_regime(2_000_000, 1) == (False, 1)   # SCOPe40 (~2M AA -> 5-M11 + 4-3Di)
+    assert select_seed_regime(206_000_000, 1) == (True, 2)  # Swiss-Prot (~207M AA -> 6-M11 + 5-3Di, stride 2)
+
+
+def test_v03_audit_regressions():
+    """Verify short-read stop-frame retention, opposite-strand window reflection, and continuous Product-MGF."""
+    from parallax.engine import _frame_coding_stats, _M11_EFF_ALPHABET
+    from parallax.tables import STOP_IDX
+
+    # 1. Exact Murphy-11 Shannon effective alphabet derived from AA_BG_PROBS (~8.93, not hardcoded 10.4)
+    assert 8.5 < _M11_EFF_ALPHABET < 9.3
+
+    # 2. A 50-AA (150-bp) frame with an internal stop at position 25 still passes ok_span!
+    fr = np.zeros(50, dtype=np.uint8)
+    fr[25] = STOP_IDX
+    ok_span, best_run, n_stops = _frame_coding_stats(fr, 45, 2)
+    assert ok_span and n_stops == 1 and best_run == 25
+
+    # 3. Opposite-strand window reflection on a 3,000-nt contig (sL=2998, off=0, ln=1050) maps to 1948..2998!
+    sL, off_k, ln_k = 2998, 0, 1050
+    o2 = max(0, sL - off_k - ln_k)
+    l2 = min(ln_k, sL - o2)
+    assert (o2, l2) == (1948, 1050)

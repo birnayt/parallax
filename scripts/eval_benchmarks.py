@@ -91,10 +91,26 @@ def eval_evalue_null(tsv_path: Path, null_fasta: Path) -> dict:
         for line in f:
             if line.startswith(">"):
                 toks = line[1:].strip().split()
-                cats[toks[0]] = toks[1].split("=")[1] if len(toks) > 1 and "=" in toks[1] else "unknown"
+                if len(toks) > 1 and "=" in toks[1]:
+                    cats[toks[0]] = toks[1].split("=")[1]
+                elif "rand_gc" in toks[0] or "randgc" in toks[0] or "random" in toks[0]:
+                    cats[toks[0]] = "random_gc"
+                elif "revgen" in toks[0] or "rev_" in toks[0]:
+                    cats[toks[0]] = "rev_genomic"
+                elif "lowcomp" in toks[0] or "repeat" in toks[0]:
+                    cats[toks[0]] = "low_complexity"
+                else:
+                    cats[toks[0]] = "unknown"
     hits = parse_outfmt6(tsv_path)
-    out = {}
+    out = {}; by_cat = {}
+    cat_list = sorted(set(cats.values()))
     for thr in (1e-1, 1e-3, 1e-5, 1e-10):
+        key = f"E<={thr:.0e}"
         n_fp = sum(1 for q in cats if hits.get(q) and hits[q][0]["evalue"] <= thr)
-        out[f"E<={thr:.0e}"] = {"n_fp_queries": n_fp, "fp_query_rate": round(n_fp / max(1, len(cats)), 5)}
-    return {"n_queries": len(cats), "overall": out}
+        out[key] = {"n_fp_queries": n_fp, "fp_query_rate": round(n_fp / max(1, len(cats)), 5)}
+        by_cat[key] = {}
+        for c in cat_list:
+            qs_c = [q for q, v in cats.items() if v == c]
+            n_c = sum(1 for q in qs_c if hits.get(q) and hits[q][0]["evalue"] <= thr)
+            by_cat[key][c] = round(n_c / max(1, len(qs_c)), 5)
+    return {"n_queries": len(cats), "overall": out, "by_category": by_cat}

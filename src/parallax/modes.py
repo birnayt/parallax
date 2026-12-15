@@ -21,8 +21,8 @@ from .dp import (
     fsw3_traceback_batch_fast,
     _CUDA_LIB,
 )
-from .evalue import compute_tau_batch_cpu, solve_yu_altschul_batch_cpu
-from .engine import ParallaxIndex, ParallaxModels, index, search, read_sequences, _has_coding_span
+from .evalue import edge_corrected_area, compute_tau_batch_cpu, solve_yu_altschul_batch_cpu, solve_joint_product_mgf_ya_batch
+from .engine import ParallaxIndex, ParallaxModels, index, search, read_sequences, _frame_coding_stats
 
 
 def blastp(
@@ -82,15 +82,15 @@ def blastp(
 
     q_alpha_joint = (w_3di_max * q_conf_flat).astype(np.float32)
     q_alpha_zero = np.zeros_like(q_alpha_joint)
-    q_bias = compute_3di_comp_bias_cpu(s_offsets, q_aa_flat, q_3di_flat, MAT3DI_NATS)
+    q_bias = compute_3di_comp_bias_cpu(s_offsets, q_aa_flat, q_3di_flat, MAT3DI_NATS, scale=0.95)
     t_enc = time.perf_counter() - t0
 
     win_q_idx = np.array([qi for qi in range(Nq) if q_aa_lens[qi] >= 5], dtype=np.int32)
     win_q_off = np.zeros(len(win_q_idx), dtype=np.int32)
     win_q_len = s_lens[win_q_idx].astype(np.int32)
     top_k_cand = 112 if idx.large_mode else int(min(180, max(96, round(11.5 * math.log2(max(16, idx.n_targets))))))
-    max_df = int(max(4000, idx.n_targets // 40)) if idx.large_mode else int(max(350, min(1400, idx.n_targets // 15)))
-    two_hit_df = 120 if idx.large_mode else int(max(120, min(320, idx.n_targets // 80)))
+    two_hit_df = min(140, max(96, int(round(3.5 * idx.mean_aa_df)))) if idx.large_mode else max(120, min(320, int(round(6.0 * idx.mean_aa_df))))
+    max_df = max(4000, int(round(200.0 * idx.mean_aa_df))) if idx.large_mode else max(350, min(1400, int(round(50.0 * idx.mean_aa_df))))
 
     t0 = time.perf_counter()
     if idx.large_mode:
@@ -174,17 +174,18 @@ def blastp(
     cal_evo, cal_joint = models.cal_evo, models.cal_joint
     tau_per_q = compute_tau_batch_cpu(s_offsets, q_aa_flat)
     # 1-frame protein search space is L_q (equivalent to q_nt = 1.5 * L_q in 2-strand formula `2*q_nt/3 = L_q`!)
-    q_equiv_nt = np.maximum(15, np.round(1.5 * q_aa_lens).astype(np.int32))
-    area_p = np.maximum(10.0, q_aa_lens[pair_q].astype(np.float64)) * float(max(1, idx.total_aa))
+    areas_e = np.array([edge_corrected_area(float(q_aa_lens[qi]), float(idx.total_aa), idx.n_targets, cal_evo.K0, cal_evo.h_entropy, True) for qi in range(Nq)], dtype=np.float64)
+    areas_j = np.array([edge_corrected_area(float(q_aa_lens[qi]), float(idx.total_aa), idx.n_targets, cal_joint.K0, cal_joint.h_entropy, True) for qi in range(Nq)], dtype=np.float64)
     inv_sqrt_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_q[pair_q].astype(np.float64)))
     bonf = 2.0 if use_joint_channel else 1.0
-    ev_nom_evo = bonf * cal_evo.K0 * area_p * np.exp(-np.minimum(700.0, (cal_evo.lam0 * inv_sqrt_tau) * sc_evo.astype(np.float64)))
-    ev_nom_min = np.minimum(ev_nom_evo, bonf * cal_joint.K0 * area_p * np.exp(-np.minimum(700.0, (cal_joint.lam0 * inv_sqrt_tau) * sc_jnt.astype(np.float64)))) if use_joint_channel else ev_nom_evo
+    ev_nom_evo = bonf * cal_evo.K0 * areas_e[pair_q] * np.exp(-np.minimum(700.0, (cal_evo.lam0 * inv_sqrt_tau) * sc_evo.astype(np.float64)))
+    ev_nom_min = np.minimum(ev_nom_evo, bonf * cal_joint.K0 * areas_j[pair_q] * np.exp(-np.minimum(700.0, (cal_joint.lam0 * inv_sqrt_tau) * sc_jnt.astype(np.float64)))) if use_joint_channel else ev_nom_evo
 
-    nom_cut = max(evalue, min(25.0, max(2.0 * evalue, 12.0)))
+    nom_cut = max(evalue, min(15.0, 1.25 * evalue))
     nom_idx = np.nonzero(ev_nom_min <= nom_cut)[0].astype(np.int32)
     rev_evo = np.zeros(len(nom_idx), dtype=np.float32); rev_jnt = np.zeros(len(nom_idx), dtype=np.float32)
     lam_ya_ratio = np.ones(len(nom_idx), dtype=np.float32)
+    lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
     if len(nom_idx) > 0:
         if use_cuda_dp:
             rev_evo, rev_jnt = fsw3_dual_score_batch_cuda(
@@ -199,18 +200,24 @@ def blastp(
             )
         lam_ya_ratio = solve_yu_altschul_batch_cpu(
             pair_q[nom_idx], pair_t[nom_idx], pair_off[nom_idx], pair_len[nom_idx], s_offsets, q_aa_flat,
-            idx.t_offsets, idx.t_aa, idx.t_rvq, models.rvq_cb, BLOSUM62_NATS, models.aa_bg, 1.0,
+            idx.t_offsets, idx.t_aa, idx.t_rvq, models.rvq_cb, BLOSUM62_NATS, models.aa_bg, 1.0, True,
         )
+        lam_3d_ratio = solve_joint_product_mgf_ya_batch(
+            pair_q[nom_idx], pair_t[nom_idx], pair_off[nom_idx], pair_len[nom_idx],
+            s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
+            idx.t_offsets, idx.t_3di, idx.t_bias, BLOSUM62_NATS, MAT3DI_NATS,
+            models.aa_bg.astype(np.float64), idx.bg3_f64,
+        ) if use_joint_channel else np.ones(len(nom_idx), dtype=np.float32)
 
     per_q_best = [{} for _ in range(Nq)]
     for ii in range(len(nom_idx)):
         k = int(nom_idx[ii]); qi = int(pair_q[k]); ti = int(pair_t[k])
         t_len = int(idx.t_offsets[ti + 1] - idx.t_offsets[ti])
-        q_nt = int(q_equiv_nt[qi]); tau = float(tau_per_q[qi]); yr = float(lam_ya_ratio[ii])
-        ev_e, b_e = cal_evo.compute_evalue(float(sc_evo[k]), q_nt, idx.total_aa, tau, cal_evo.lam0 * yr, float(rev_evo[ii]), t_len)
+        q_aa_l = int(q_aa_lens[qi]); tau = float(tau_per_q[qi]); yr = float(lam_ya_ratio[ii]); y3 = float(lam_3d_ratio[ii])
+        ev_e, b_e = cal_evo.compute_evalue(float(sc_evo[k]), q_aa_l, idx.total_aa, tau, cal_evo.lam0 * yr, float(rev_evo[ii]), t_len, idx.n_targets, True)
         ev_e *= bonf; b_e = max(0.0, b_e - (1.0 if use_joint_channel else 0.0))
         if use_joint_channel:
-            ev_j, b_j = cal_joint.compute_evalue(float(sc_jnt[k]), q_nt, idx.total_aa, tau, cal_joint.lam0 * yr, float(rev_jnt[ii]), t_len)
+            ev_j, b_j = cal_joint.compute_evalue(float(sc_jnt[k]), q_aa_l, idx.total_aa, tau, cal_joint.lam0 * min(yr, y3), float(rev_jnt[ii]), t_len, idx.n_targets, True)
             ev_j *= bonf; b_j = max(0.0, b_j - 1.0)
             ev, bits, ch_j = (ev_j, b_j, True) if (ev_j < ev_e or (ev_j == ev_e and b_j > b_e)) else (ev_e, b_e, False)
         else:
@@ -346,7 +353,7 @@ def _extract_coding_frames_fasta(nuc_fasta: str | Path, out_faa: Path):
                 st_ch = "r" if is_rev else "f"
                 for ph in range(3):
                     fr = arr[ph::3]
-                    if len(fr) >= 10 and _has_coding_span(fr, 45, 2):
+                    if len(fr) >= 10 and _frame_coding_stats(fr, 45, 2)[0]:
                         fid = f"{seq_id}__px_{st_ch}{ph}"
                         pstr = "".join(AA_ALPHABET[a] if a < 20 else "X" for a in fr)
                         f.write(f">{fid}\n{pstr}\n")

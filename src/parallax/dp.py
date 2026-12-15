@@ -1,4 +1,4 @@
-"""PARALLAX v0.2 Unified 2-Strand Native 3-Phase Frameshift + Stop-Codon-Tolerant Smith-Waterman DP.
+"""PARALLAX v0.3 Unified 2-Strand Native 3-Phase Frameshift + Stop-Codon-Tolerant Smith-Waterman DP.
 Supports bidirectional 3Di compositional bias (query + target, 1 B/res) across:
   1) __half2 packed CUDA warp-shuffle dual-channel kernel (`libparallax_cuda.so`) on NVIDIA GPUs
   2) 32-wide AVX-512 int16 OpenMP dual-channel kernel (`libparallax_fast.so`) with portable OpenMP fallback
@@ -16,7 +16,7 @@ from numba import njit, prange
 @njit(parallel=True, cache=True)
 def compute_3di_comp_bias_cpu(
     q_offsets: np.ndarray, q_aa_flat: np.ndarray, q_3di_flat: np.ndarray, m3di: np.ndarray,
-    half_win: int = 20, scale: float = 0.75,
+    half_win: int = 20, scale: float = 0.95,
 ) -> np.ndarray:
     """Query-side local 3Di compositional bias along each reading frame (stride-3 codons)."""
     Ns = q_offsets.shape[0] - 1
@@ -48,7 +48,7 @@ def compute_3di_comp_bias_cpu(
 @njit(parallel=True, cache=True)
 def compute_target_3di_bias_u8(
     t_offsets: np.ndarray, t_aa_flat: np.ndarray, t_3di_flat: np.ndarray, m3di: np.ndarray,
-    half_win: int = 20, scale: float = 0.75,
+    half_win: int = 20, scale: float = 0.95,
 ) -> np.ndarray:
     """Target-side local 3Di compositional bias quantized to uint8 (0.02 nats/unit, max 5.10 nats, 1 B/res).
     Paired with query-side bias (`0.5*(q_bias + t_bias)`), suppresses reversed beta-sheet & helix decoy FPs.
