@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "parallax-align"
+version = "0.1.0"
+description = "PARALLAX: Single-setting three-phase structural-evolutionary translated DNA-to-protein sequence aligner"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "Alexander Tarashansky" },
+]
+keywords = [
+    "bioinformatics",
+    "blastx",
+    "sequence-alignment",
+    "frameshift",
+    "remote-homology",
+    "metagenomics",
+    "structural-alphabet",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "numba>=0.59",
+    "torch>=2.2",
+    "transformers>=4.40",
+]
+
+[project.urls]
+Homepage = "https://github.com/openevidence/parallax"
+Repository = "https://github.com/openevidence/parallax"
+Issues = "https://github.com/openevidence/parallax/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "scipy>=1.11",
+    "matplotlib>=3.8",
+]
+
+[project.scripts]
+parallax = "parallax.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+parallax = ["csrc/*.cpp", "csrc/*.cu", "*.so"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

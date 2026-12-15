@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use PARALLAX in your research, please cite it as below."
+title: "PARALLAX: Single-Setting Three-Phase Structural-Evolutionary Translated Sequence Alignment"
+type: software
+version: "0.1.0"
+date-released: "2026-12-15"
+license: MIT
+repository-code: "https://github.com/openevidence/parallax"
+url: "https://github.com/openevidence/parallax"
+authors:
+  - family-names: Tarashansky
+    given-names: Alexander
+    affiliation: OpenEvidence
+keywords:
+  - bioinformatics
+  - sequence-alignment
+  - blastx
+  - remote-homology
+  - frameshift-alignment
+  - metagenomics
