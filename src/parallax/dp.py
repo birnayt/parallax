@@ -1,7 +1,7 @@
 """PARALLAX v0.7 Unified 2-Strand Native 3-Phase Frameshift + Stop-Codon-Tolerant Smith-Waterman DP.
 Supports bidirectional 3Di compositional bias (query + target, 1 B/res) across:
   1) __half2 packed CUDA warp-shuffle dual-channel kernel (`libparallax_cuda.so`) on NVIDIA GPUs
-  2) 32-wide AVX-512 int16 OpenMP dual-channel kernel (`libparallax_fast.so`) with portable OpenMP fallback
+  2) 32-wide AVX-512 int16 OpenMP dual-channel kernel (`libparallax_fast.{so,dylib}`) with portable OpenMP fallback
   3) Portable Numba parallel CPU fallback
 """
 
@@ -285,21 +285,13 @@ def fsw3_traceback_batch_numba(
     return out
 
 
+from ._native_loader import NATIVE_ABI_VERSION as _NATIVE_ABI_VERSION, check_native_abi as _check_abi, load_native_cpu_lib as _load_cpu_lib
+
 _DUAL_LIB = None
 _HAS_CPP_TB = False
-_FAST_SO = Path(__file__).with_name("libparallax_fast.so")
-_NATIVE_ABI_VERSION = 7
-def _check_abi(lib) -> bool:
-    fn = getattr(lib, "parallax_native_abi_version", None)
-    if fn is None: return False
-    fn.restype = ctypes.c_int32
-    return int(fn()) == _NATIVE_ABI_VERSION
-
-if _FAST_SO.exists():
+_cand = _load_cpu_lib()
+if _cand is not None:
     try:
-        _cand = ctypes.CDLL(str(_FAST_SO))
-        if not _check_abi(_cand):
-            raise OSError("Stale libparallax_fast.so ABI (re-run `parallax build-native`)")
         _DUAL_LIB = _cand
         _DUAL_LIB.fsw3_dual_int16_avx512.argtypes = [
             ctypes.c_int32,

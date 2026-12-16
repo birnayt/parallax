@@ -7,9 +7,51 @@
 #if defined(__AVX512BW__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
+#include <atomic>
 #ifdef _OPENMP
 #include <omp.h>
+#else
+#include <thread>
 #endif
+
+// Portable multi-core dynamic chunk runner: uses OpenMP when compiled with -fopenmp,
+// otherwise C++17 std::thread (gives macOS wheels multi-core speed with zero libomp dependency).
+template <typename WorkerFn>
+static inline void _parallax_parallel_chunks(int32_t n_items, int32_t chunk, WorkerFn&& worker) {
+    if (n_items <= 0) return;
+    if (chunk < 1) chunk = 1;
+    std::atomic<int32_t> cursor{0};
+    auto next_range = [&](int32_t& b0, int32_t& b1) -> bool {
+        b0 = cursor.fetch_add(chunk, std::memory_order_relaxed);
+        if (b0 >= n_items) return false;
+        b1 = std::min(n_items, b0 + chunk);
+        return true;
+    };
+#ifdef _OPENMP
+    #pragma omp parallel
+    {
+        worker(next_range);
+    }
+#else
+    int n_thr = (int)std::thread::hardware_concurrency();
+    if (const char* env = std::getenv("OMP_NUM_THREADS")) {
+        int ev = std::atoi(env);
+        if (ev > 0) n_thr = ev;
+    }
+    if (n_thr < 1) n_thr = 1;
+    int32_t n_chunks = (n_items + chunk - 1) / chunk;
+    if (n_thr > n_chunks) n_thr = n_chunks;
+    if (n_thr <= 1) {
+        worker(next_range);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve((size_t)(n_thr - 1));
+    for (int t = 1; t < n_thr; ++t) pool.emplace_back([&]() { worker(next_range); });
+    worker(next_range);
+    for (auto& th : pool) th.join();
+#endif
+}
 
 extern "C" {
 
@@ -79,12 +121,12 @@ void fsw3_dual_int16_avx512(
     int32_t n_groups = (P + 31) / 32;
     const bool has_tb = (t_bias_flat != nullptr);
 
-    #pragma omp parallel
-    {
+    _parallax_parallel_chunks(n_groups, 4, [&](auto&& _next) {
         std::vector<int16_t> He_buf, Ie_buf, Hj_buf, Ij_buf;
 
-        #pragma omp for schedule(dynamic, 4)
-        for (int32_t g = 0; g < n_groups; ++g) {
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t g = _b0; g < _b1; ++g) {
             int32_t base_k = g * 32;
             int32_t cnt = std::min(32, P - base_k);
 
@@ -270,7 +312,7 @@ void fsw3_dual_int16_avx512(
                 if (compute_jnt) out_jnt[idx_o] = (float)bj_arr[lane] * INV_SC;
             }
         }
-    }
+    });
 #elif defined(__AVX2__)
     // 16-wide AVX2 int16 fused dual-channel 3-phase frameshift DP (OpenMP)
     // Runs on all modern x86-64 CPUs without AVX-512 (~5x-8x faster than scalar OpenMP!)
@@ -304,12 +346,12 @@ void fsw3_dual_int16_avx512(
     int32_t n_groups = (P + 15) / 16;
     const bool has_tb = (t_bias_flat != nullptr);
 
-    #pragma omp parallel
-    {
+    _parallax_parallel_chunks(n_groups, 4, [&](auto&& _next) {
         std::vector<int16_t> He_buf, Ie_buf, Hj_buf, Ij_buf;
 
-        #pragma omp for schedule(dynamic, 4)
-        for (int32_t g = 0; g < n_groups; ++g) {
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t g = _b0; g < _b1; ++g) {
             int32_t base_k = g * 16;
             int32_t cnt = std::min(16, P - base_k);
 
@@ -495,14 +537,14 @@ void fsw3_dual_int16_avx512(
                 if (compute_jnt) out_jnt[idx_o] = (float)bj_arr[lane] * INV_SC;
             }
         }
-    }
+    });
 #else
     const bool has_tb = (t_bias_flat != nullptr);
-    #pragma omp parallel
-    {
+    _parallax_parallel_chunks(P, 8, [&](auto&& _next) {
         std::vector<float> He, Ie, Hj, Ij;
-        #pragma omp for schedule(dynamic, 8)
-        for (int32_t k = 0; k < P; ++k) {
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t k = _b0; k < _b1; ++k) {
             int32_t qi = pair_q_idx[k], ti = pair_t_idx[k];
             int64_t qs = q_offsets[qi] + pair_q_off[k];
             int32_t Lq = pair_q_len[k];
@@ -574,7 +616,7 @@ void fsw3_dual_int16_avx512(
             }
             out_evo[k] = best_e; if (compute_jnt) out_jnt[k] = best_j;
         }
-    }
+    });
 #endif
 }
 
@@ -671,8 +713,7 @@ void prefilter_unified_cpp(
     const uint32_t* tbl_t[6]  = {m6_t,   m6s_t,   m6a_t,   m6b_t,   d5_t,   d5s_t};
     const uint16_t* tbl_p[6]  = {m6_p,   m6s_p,   m6a_p,   m6b_p,   d5_p,   d5s_p};
 
-    #pragma omp parallel
-    {
+    _parallax_parallel_chunks(W, 4, [&](auto&& _next) {
         uint32_t cap = 4096u;
         uint32_t mask = cap - 1u;
         std::vector<PrefSlot> tbl(cap);
@@ -760,8 +801,9 @@ void prefilter_unified_cpp(
         std::vector<std::pair<float, int32_t>> top_buf;
         top_buf.reserve(4096);
 
-        #pragma omp for schedule(dynamic, 4)
-        for (int32_t wi = 0; wi < W; ++wi) {
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t wi = _b0; wi < _b1; ++wi) {
             if (++stamp >= 2000000000) {
                 for (uint32_t i = 0; i < cap; ++i) tbl[i].seen_stamp = 0;
                 stamp = 1;
@@ -858,7 +900,7 @@ void prefilter_unified_cpp(
                 for (int32_t k = 0; k < nk; ++k) { out_t[k] = top_buf[k].second; out_s[k] = top_buf[k].first; }
             }
         }
-    }
+    });
 }
 
 // =============================================================================
@@ -878,13 +920,13 @@ void fsw3_v2_traceback_batch_cpp(
 ) {
     if (P <= 0) return;
     const bool has_tb = (t_bias_flat != nullptr);
-    #pragma omp parallel
-    {
+    _parallax_parallel_chunks(P, 16, [&](auto&& _next) {
         std::vector<float> H_ring, I_ring;
         std::vector<uint8_t> bt;
 
-        #pragma omp for schedule(dynamic, 16)
-        for (int32_t k = 0; k < P; ++k) {
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t k = _b0; k < _b1; ++k) {
             int32_t* row = out_tb + (int64_t)k * 9;
             for (int z = 0; z < 9; ++z) row[z] = 0;
 
@@ -1044,7 +1086,7 @@ void fsw3_v2_traceback_batch_cpp(
             row[0] = q_start; row[1] = q_end; row[2] = t_start; row[3] = t_end;
             row[4] = alen; row[5] = n_id; row[6] = n_mm; row[7] = n_go; row[8] = n_fs;
         }
-    }
+    });
 }
 
 // =============================================================================
@@ -1113,11 +1155,11 @@ void solve_yu_altschul_batch_cpp(
     std::vector<double> u_lam_bg(U, 0.0);
     std::vector<double> u_avg_exp((size_t)U * 20, 0.0);
 
-    #pragma omp parallel
-    {
+    _parallax_parallel_chunks(U, 32, [&](auto&& _next) {
         std::vector<float> t_pssm;
-        #pragma omp for schedule(dynamic, 32)
-        for (int32_t ui = 0; ui < U; ++ui) {
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t ui = _b0; ui < _b1; ++ui) {
             int32_t ti = uniq_t[ui];
             int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
             int32_t Lt = (int32_t)(te - ts);
@@ -1153,13 +1195,13 @@ void solve_yu_altschul_batch_cpp(
                 for (int a = 0; a < 20; ++a) ae[a] *= inv_Lt;
             }
         }
-    }
+    });
 
-    #pragma omp parallel
-    {
+    _parallax_parallel_chunks(P, 64, [&](auto&& _next) {
         std::vector<float> t_pssm;
-        #pragma omp for schedule(dynamic, 64)
-        for (int32_t k = 0; k < P; ++k) {
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t k = _b0; k < _b1; ++k) {
             int32_t si = pair_q_idx[k], ti = pair_t_idx[k];
             int64_t qs = q_offsets[si] + pair_q_off[k];
             int32_t Lq = pair_q_len[k];
@@ -1213,7 +1255,7 @@ void solve_yu_altschul_batch_cpp(
             if (ratio > 1.0) ratio = 1.0;
             out[k] = (float)((double)lam0 * ratio);
         }
-    }
+    });
 }
 
 // =============================================================================
@@ -1296,8 +1338,10 @@ void solve_joint_product_mgf_ya_cpp(
     std::vector<double> u_tbm(Ut, 0.0);
     std::vector<double> u_tn(Ut, 0.0);
 
-    #pragma omp parallel for schedule(static)
-    for (int32_t ui = 0; ui < Ut; ++ui) {
+    _parallax_parallel_chunks(Ut, 64, [&](auto&& _next) {
+    int32_t _b0, _b1;
+    while (_next(_b0, _b1))
+    for (int32_t ui = _b0; ui < _b1; ++ui) {
         int32_t ti = uniq_t[ui];
         int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
         double ta_cnt[20] = {0.0}, t3_cnt[20] = {0.0}, t_n = 0.0, tb_sum = 0.0;
@@ -1321,6 +1365,7 @@ void solve_joint_product_mgf_ya_cpp(
         }
         u_tbm[ui] = has_tb ? (tb_sum / t_n) : 0.0;
     }
+    });
 
     // Precompute unique-query-window shrunk AA (u_pqa) & 3Di (u_pq3), al_mean, qb_mean ONCE per window!
     struct QWinKey {
@@ -1341,8 +1386,10 @@ void solve_joint_product_mgf_ya_cpp(
     std::vector<double> u_pq3((size_t)Uq * 20, 0.0);
     std::vector<double> u_alm(Uq, 0.0), u_qbm(Uq, 0.0), u_qn(Uq, 0.0);
 
-    #pragma omp parallel for schedule(static)
-    for (int32_t ui = 0; ui < Uq; ++ui) {
+    _parallax_parallel_chunks(Uq, 64, [&](auto&& _next) {
+    int32_t _b0, _b1;
+    while (_next(_b0, _b1))
+    for (int32_t ui = _b0; ui < _b1; ++ui) {
         int32_t si = uniq_q[ui].si, Lq = uniq_q[ui].len;
         if (Lq <= 0) continue;
         int64_t qs = q_offsets[si] + uniq_q[ui].off;
@@ -1376,9 +1423,12 @@ void solve_joint_product_mgf_ya_cpp(
         u_alm[ui] = al_sum / q_n;
         u_qbm[ui] = qb_sum / q_n;
     }
+    });
 
-    #pragma omp parallel for schedule(dynamic, 128)
-    for (int32_t k = 0; k < P; ++k) {
+    _parallax_parallel_chunks(P, 128, [&](auto&& _next) {
+    int32_t _b0, _b1;
+    while (_next(_b0, _b1))
+    for (int32_t k = _b0; k < _b1; ++k) {
         out[k] = 1.0f;
         QWinKey qk{pair_q_idx[k], pair_q_off[k], pair_q_len[k]};
         int32_t uqi = (int32_t)(std::lower_bound(uniq_q.begin(), uniq_q.end(), qk) - uniq_q.begin());
@@ -1421,6 +1471,7 @@ void solve_joint_product_mgf_ya_cpp(
         if (ratio > 1.0) ratio = 1.0;
         out[k] = (float)ratio;
     }
+    });
 }
 
 } // extern "C"

@@ -41,7 +41,7 @@ def build_native(cxx: str = "g++", nvcc: str = "nvcc", cuda_arch: str = "auto"):
     if cxx_bin:
         try:
             obj = pkg_dir / "_parallax_fast.o"
-            out_so = pkg_dir / "libparallax_fast.so"
+            out_so = pkg_dir / ("libparallax_fast.dylib" if sys.platform == "darwin" else "libparallax_fast.so")
             is_macos = (sys.platform == "darwin")
             is_arm = platform.machine().lower() in ("arm64", "aarch64")
             arch_flags = ["-mcpu=native"] if (is_macos and is_arm) else ([] if is_arm else ["-march=native"])

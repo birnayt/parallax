@@ -465,3 +465,16 @@ def test_issue3_offline_esm_from_config_zero_network():
     with torch.no_grad():
         ps, l3, h = m(ids, am)
     assert ps.shape == (1, 3, 20) and l3.shape == (1, 3, 20) and h.shape == (1, 3, 480)
+
+
+def test_native_loader_search_order_and_abi_guard():
+    """Verify _native_loader prioritizes user build-native over bundled _native/ and enforces ABI v7."""
+    from parallax._native_loader import candidate_cpu_lib_paths, NATIVE_ABI_VERSION, load_native_cpu_lib, loaded_cpu_lib_path
+    paths = candidate_cpu_lib_paths()
+    assert len(paths) >= 2
+    assert paths[0].parent.name == "parallax"
+    assert paths[-1].parent.name == "_native"
+    assert NATIVE_ABI_VERSION == 7
+    lib = load_native_cpu_lib()
+    if lib is not None:
+        assert loaded_cpu_lib_path() in paths

@@ -13,17 +13,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install package and test dependencies
+      - name: Build and install wheel with bundled portable C++ native library
         run: |
           python -m pip install --upgrade pip build twine pytest
-          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu -e ".[dev]"
-      - name: Run unit tests (portable Numba backend)
-        run: pytest -v tests/test_parallax.py
-      - name: Build native C++ OpenMP extension and re-test
+          PARALLAX_REQUIRE_NATIVE=1 python -W error -m build
+          twine check --strict dist/*
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu dist/*.whl
+      - name: Verify bundled precompiled C++ library loads out of the box and passes tests
+        run: |
+          python -c "from parallax import dp, prefilter, evalue; from parallax._native_loader import loaded_cpu_lib_path; assert dp._DUAL_LIB is not None and prefilter._FAST_PREF_LIB is not None and evalue._EV_CPP_LIB is not None; print('Bundled native lib:', loaded_cpu_lib_path())"
+          pytest -v tests/test_parallax.py
+      - name: Verify optional build-native host rebuild and re-test
         run: |
           parallax build-native
           pytest -v tests/test_parallax.py
-      - name: Check PEP 639 packaging
-        run: |
-          python -W error -m build
-          twine check --strict dist/*

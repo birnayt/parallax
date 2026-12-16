@@ -270,19 +270,13 @@ def prefilter_unified_numba(
             cand_t[wi, k] = best_t; cand_s[wi, k] = best_s; scores_t[best_i] = 0.0
     return cand_t, cand_s
 
-_FAST_PREF_LIB = None
-_PREF_SO = Path(__file__).with_name("libparallax_fast.so")
-_NATIVE_ABI_VERSION = 7
-def _pf_check_abi(lib) -> bool:
-    fn = getattr(lib, "parallax_native_abi_version", None)
-    if fn is None: return False
-    fn.restype = ctypes.c_int32
-    return int(fn()) == _NATIVE_ABI_VERSION
+from ._native_loader import load_native_cpu_lib as _load_cpu_lib
 
-if _PREF_SO.exists():
+_FAST_PREF_LIB = None
+_lib = _load_cpu_lib()
+if _lib is not None:
     try:
-        _lib = ctypes.CDLL(str(_PREF_SO))
-        if _pf_check_abi(_lib) and hasattr(_lib, "prefilter_unified_cpp"):
+        if hasattr(_lib, "prefilter_unified_cpp"):
             _lib.prefilter_unified_cpp.argtypes = (
                 [ctypes.c_int32] + [ctypes.c_void_p] * 33
                 + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_int32]

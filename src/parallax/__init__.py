@@ -8,7 +8,7 @@ import sys
 if sys.platform == "darwin":
     os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
 
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 
 from .engine import ParallaxIndex, ParallaxModels, index, search, calibrate_alp
 from .modes import blastp, tblastn, tblastx

@@ -452,18 +452,13 @@ class EValueCalibrator:
         )
 
 
+from ._native_loader import load_native_cpu_lib as _load_cpu_lib
+
 _EV_CPP_LIB = None
-_EV_SO = _Path(__file__).with_name("libparallax_fast.so")
-_NATIVE_ABI_VERSION = 7
-if _EV_SO.exists():
+_lib = _load_cpu_lib()
+if _lib is not None:
     try:
-        _lib = _ctypes.CDLL(str(_EV_SO))
-        _abi_fn = getattr(_lib, "parallax_native_abi_version", None)
-        _abi_ok = False
-        if _abi_fn is not None:
-            _abi_fn.restype = _ctypes.c_int32
-            _abi_ok = (int(_abi_fn()) == _NATIVE_ABI_VERSION)
-        if _abi_ok and hasattr(_lib, "solve_yu_altschul_batch_cpp") and hasattr(_lib, "solve_joint_product_mgf_ya_cpp"):
+        if hasattr(_lib, "solve_yu_altschul_batch_cpp") and hasattr(_lib, "solve_joint_product_mgf_ya_cpp"):
             _lib.solve_yu_altschul_batch_cpp.argtypes = [
                 _ctypes.c_int32,
                 _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,

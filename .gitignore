@@ -6,4 +6,5 @@ build/
 .pytest_cache/
 *.o
 *.so
+*.dylib
 .DS_Store

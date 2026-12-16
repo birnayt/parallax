@@ -3,7 +3,7 @@
 [![PyPI](https://img.shields.io/pypi/v/parallax-align.svg)](https://pypi.org/project/parallax-align/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![Release](https://img.shields.io/badge/release-v0.7.0-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.7.0)
+[![Release](https://img.shields.io/badge/release-v0.7.1-green.svg)](https://github.com/openevidence/parallax/releases/tag/v0.7.1)
 [![Paper PDF (v0.2.0 preprint)](https://img.shields.io/badge/Paper_PDF-v0.2.0_preprint-b31b1b.svg)](https://github.com/openevidence/parallax/blob/main/paper/PARALLAX.pdf)
 
 **PARALLAX** is a **zero-tuning-knob** (no dataset-specific tuning or sensitivity tiers), three-phase structural–evolutionary sequence aligner supporting **`blastx`** (DNA/RNA → protein), **`blastp`** (protein → protein), **`tblastn`** (protein → DNA/RNA, with non-overlapping multi-copy HSP retention), and **`tblastx`** (symmetric bidirectional DNA/RNA → DNA/RNA bridging frameshifts and internal stop codons on both strands). One continuous, unified pipeline runs identically across all database sizes (exact default `seed_stride=1` everywhere) and query lengths—combining uniform 1-hit 4-shape spaced `6-M11` + 2-shape `5-3Di` GPU/CPU seeding, single-pass always-on dense embedding retrieval, native frameshift and symmetric stop-codon dynamic programming, two-distribution EVD calibration, and ungated pair-composition Product-MGF adjustment—writing standard 12-column BLAST tabular (`outfmt 6`) output.
@@ -44,10 +44,9 @@ Head-to-head on identical hardware (**1× NVIDIA H100 80GB + 32-core CPU**) agai
 
 ```bash
 pip install parallax-align
-# Linux: compiles AVX-512 / AVX2 / portable OpenMP C++ native library
-# macOS: detects Apple Clang + optional Homebrew libomp (`brew install libomp` for OpenMP)
-parallax build-native
 ```
+
+Precompiled multi-core portable C++ native wheels ship out of the box for Linux (`x86_64` & `aarch64`, OpenMP) and macOS (`arm64` & `x86_64`, C++17 `std::thread` with zero `libomp` conflicts). Optionally run `parallax build-native` to recompile locally for host-specific AVX-512 / AVX2 SIMD (required to reproduce the AVX2 CPU DP timings below).
 
 *(On macOS, PARALLAX automatically sets `NUMBA_THREADING_LAYER=workqueue` when unset to prevent PyTorch/Numba `libomp.dylib` conflicts.)*
 
@@ -103,7 +102,7 @@ hits_tx = parallax.tblastx("query.fna", "subject.fna", out_tsv="hits_tblastx.tsv
    Every database—from 10 proteins to 571k Swiss-Prot (at the identical default `seed_stride=1`)—and every query length uses the exact same retrieval recipe: uniform 1-hit 4-shape spaced `Murphy-11` 6-mer (`111111`, `1101111`, `1110111`, `11010111`) + 2-shape `3Di` 5-mer (`11111`, `110111`) seeding with order-independent 2-pass `(b1, b2)` accumulation ($b_1 = \max_{u \ge 2.0}(u, \mathrm{diag})$, $b_2 = \max_{u \ge 2.0,\, 4 \le |d - d_1| \le 60} u$, smooth blend $b_1 + 0.65\, b_2^2 / (b_2 + 2.8)$) and deterministic `(score desc, tid asc)` top-$K$ selection, paired with always-on per-window centered dense pooled-embedding cosine retrieval (`top_k_dense = 48`) across uniform sliding windows (`w_size = 1050 nt`, `w_step = 525 nt`). When GPU memory comfortably holds the CSR tables, `parallax_cuda_prefilter_unified` runs this exact order-independent algorithm on GPU using 1,024-position seed tiling (arbitrary query length), direct-indexed per-CTA buffers, and a log-scaled 64-bucket histogram with exact overflow fallback (falling back transparently to the matching C++ OpenMP/Numba implementation on CPU or smaller GPUs).
 4. **Hardware-Native CUDA Warp-Shuffle Scoring & Traceback + Cached C++ OpenMP Calibration:**
    - **GPU (`libparallax_cuda.so`):** Persistent-CTA unified prefilter + `__half2`-packed warp-shuffle dual-channel DP + chunked `float32` warp-shuffle 3-state Gotoh traceback.
-   - **CPU (`libparallax_fast.so`):** 32-wide AVX-512 `int16`, 16-wide AVX2 `int16`, portable non-AVX / non-OpenMP fallback (Linux & macOS), 1-byte/cell L1-ring-buffer Gotoh traceback, and unique-target/window cached ungated safeguarded Newton–Raphson pairwise Yu–Altschul & exact pair-composition Product-MGF solvers in C++.
+   - **CPU (`libparallax_fast.{so,dylib}`):** 32-wide AVX-512 `int16`, 16-wide AVX2 `int16`, portable non-AVX / non-OpenMP fallback (Linux & macOS), 1-byte/cell L1-ring-buffer Gotoh traceback, and unique-target/window cached ungated safeguarded Newton–Raphson pairwise Yu–Altschul & exact pair-composition Product-MGF solvers in C++.
 5. **Two-Distribution EVD Calibration & Continuous Ungated 3-Layer E-Values:**
    Pairwise $Q\text{ vs }\mathrm{rev}(T)$ grid-search Gumbel MLE parameters (0.01-step $\lambda \in [0.30, 1.50]$, 5 iterations over ~6,000 coprime-strided draws) provide unbiased 50th-percentile Layer-3 null medians $\mu_{\mathrm{rev}}(L_Q, L_T)$, while forward-vs-forward post-Layer-3 maxima parameters $(\lambda_0, K_0)$ are fit via robust Gumbel Interquartile Range ($Q_{25}, Q_{50}, Q_{75}$) across all 2,500 validation proteins ($\le 220$ AA, $\ge 50$ AA) against 100 random forward targets without post-hoc tail trimming. Significance combines evolutionary and joint channels via $E_{\mathrm{final}} = \min(2 E_{\mathrm{evo}}, 2 E_{\mathrm{joint}})$ with Altschul–Gish finite-length edge-corrected area ($H_{\mathrm{B62}} = 0.3863$, $H_{\mathrm{joint}} = 0.2991$), continuous Dirichlet-shrunk entropy + smooth quadratic autocorrelation excess $\tau_{\mathrm{LR}}(Q)$, ungated Dirichlet-shrunk pairwise Yu–Altschul & pair-AA + pair-3Di Product-MGF (subtracting the exact DP `mean_bias`), and uniform 2-strand reflected-window $Q\text{ vs }\mathrm{rev}(T)$ subtraction on every nominal survivor ($E_{\mathrm{nom}} \le \text{evalue}$).
 
@@ -212,7 +211,7 @@ python3 scripts/make_figures.py
   author       = {Tarashansky, Alexander},
   title        = {{PARALLAX}: Zero-Tuning Three-Phase Structural-Evolutionary Sequence Alignment},
   year         = {2026},
-  version      = {0.7.0},
+  version      = {0.7.1},
   publisher    = {OpenEvidence},
   url          = {https://github.com/openevidence/parallax}
 }
