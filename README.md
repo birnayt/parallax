@@ -8,6 +8,11 @@
 
 **PARALLAX** is a **zero-tuning-knob** (no dataset-specific tuning or sensitivity tiers), three-phase structural–evolutionary sequence aligner supporting **`blastx`** (DNA/RNA → protein), **`blastp`** (protein → protein), **`tblastn`** (protein → DNA/RNA), and **`tblastx`** (DNA/RNA → DNA/RNA). One continuous, unified pipeline runs identically across all database sizes (exact default `seed_stride=1` everywhere) and query lengths—combining uniform 1-hit `6-M11 + 5-3Di` seeding, always-on dense embedding retrieval, native frameshift and stop-codon dynamic programming, robust Gumbel-IQR E-value calibration, and continuous ungated compositional adjustment—writing standard 12-column BLAST tabular (`outfmt 6`) output.
 
+https://github.com/user-attachments/assets/7190f98a-79b9-4858-a4a3-3414acacf766
+
+*PARALLAX v0.1.0 — Two atoms of iron (4:17 explainer; [full 1080p60 master MP4](https://github.com/openevidence/parallax/releases/download/v0.5.0/PARALLAX_explainer_1080p60.mp4)).*
+
+
 ```bash
 pip install parallax-align
 ```
