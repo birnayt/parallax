@@ -151,7 +151,7 @@ def fig1():
         ax = fig.add_subplot(sub[j])
         vals = [BP[a][m] for a, _ in bpk]
         ax.bar(range(3), vals, width=0.78, color=[C[c] for _, c in bpk], ec="none")
-        ymax = ymax * 1.27                       # headroom so the ratio note clears the three wide bars
+        ymax = ymax * (1.5 if m == "sens1fp_fold" else 1.27)                       # headroom so the ratio note clears the three wide bars
         ax.set_ylim(0, ymax); ax.set_xlim(-0.9, 2.9); ax.set_xticks([])
         ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(4))
         p = vals[2]; bi = int(np.argmax(vals[:2])); best = vals[bi]
@@ -204,7 +204,7 @@ def fig1():
     for k, (dx, dy, ha, t) in lab.items():
         ax.annotate(t, pts[k], xytext=(dx, dy), textcoords="offset points", ha=ha, va="center", fontsize=6.6,
                     color=INK[k], fontweight="bold" if k == "parallax" else "normal", path_effects=HALO, zorder=5)
-    ax.set_xscale("log"); ax.set_xlim(30, 3200); ax.set_ylim(0, 0.48)
+    ax.set_xscale("log"); ax.set_xlim(20, 3200); ax.set_ylim(0, 0.48)
     ax.set_xticks([30, 100, 300, 1000, 3000]); ax.set_xticklabels(["30", "100", "300", "1,000", "3,000"]); ax.minorticks_off()
     ax.set_xlabel("Queries per second (log scale) \u2192 faster"); ax.set_ylabel("Superfamily sensitivity")
     ax.text(0.985, 0.985, "DNA queries, development set\nPARALLAX: one GPU + 32 cores, one setting\nOthers: 32 cores, one point per sensitivity tier",
@@ -254,7 +254,7 @@ def end_labels(ax, x, items, gap, size=6.6, dx=5):
 
 def fig2():
     fig = plt.figure(figsize=(7.8, 8.9))
-    fig.text(0.012, 0.987, "One PARALLAX setting leads on every short-read set and survives indels like a dedicated frameshift mode",
+    fig.text(0.012, 0.987, "One PARALLAX setting has the highest short-read top-hit accuracy and keeps pace with a frameshift mode",
              fontsize=9.4, color="#111111", va="top", ha="left")
     fig.canvas.draw()
     legend_row(fig, MAIN, 0.955, x0=0.012, names=SHORT)
@@ -293,9 +293,15 @@ def fig2():
         clean[title] = d["parallax"].get("e1e3_precision") == 1.0
         if j == 0: axA = ax
     n150 = sum(clean[t] for t in clean if t.startswith("150"))
-    tA = ("Short reads: highest top-hit accuracy and highest F1 on all three sets" if all(lead.values())
-          else f"Short reads: highest top-hit accuracy and F1 on {sum(lead.values())} of 3 sets")
-    if n150 == 2: tA += "; no false call at E \u2264 0.001 in either 150 bp set"
+    others = [k for k in ROWS if k != "parallax"]
+    top1_lead = [t for t, d in sets if d["parallax"]["top1_sf_recall"] > max(d[k]["top1_sf_recall"] for k in others)]
+    f1_lead = [t for t, d in sets if d["parallax"]["e1e3_f1"] > max(d[k]["e1e3_f1"] for k in others)]
+    tA = ("Short reads: highest top-hit accuracy on all three sets" if len(top1_lead) == 3
+          else f"Short reads: highest top-hit accuracy on {len(top1_lead)} of 3 sets")
+    if len(f1_lead) == 3: tA += "; highest F1 on all three"
+    elif f1_lead == ["300 bp reads"]: tA += "; highest F1 at 300 bp, below DIAMOND ultra and NCBI blastx at 150 bp"
+    else: tA += f"; highest F1 on {len(f1_lead)} of 3"
+    print("fig2A title:", tA, "| top1 lead", top1_lead, "| F1 lead", f1_lead, "| precision at 1e-3", clean)
     ptitle(axA, "A", tA, dx=-108, up=44)
     h = [Line2D([], [], marker="o", ls="-", color="#444444", ms=4.5, lw=1.2, label="Top hit in the correct superfamily (95% interval)"),
          Line2D([], [], marker="D", ls="none", mfc="white", mec="#444444", ms=4.2, mew=1.0, label="F1 of hits called at E \u2264 0.001")]
@@ -388,7 +394,7 @@ def fig3():
         ax.set_yticks(range(len(ROWS))); ax.set_yticklabels([SHORT[k] for k in ROWS[::-1]] if j == 0 else []); ax.tick_params(axis="y", length=0)
         if j == 0:
             ax.get_yticklabels()[-1].set_fontweight("bold"); ax.get_yticklabels()[-1].set_color(NAVY)
-            ptitle(ax, "A", "Divergent viral fossils in host DNA: ahead on the held-out chromosome, within sampling error", dx=-108, up=46)
+            ptitle(ax, "A", ("Divergent viral fossils in host DNA: highest area under precision-recall on the held-out chromosome, no false hit" if B2["parallax"]["auprc"] >= max(B2[q]["auprc"] for q in ROWS[1:]) and B2["parallax"]["fp_per_mb_at_1e5"] == 0 else "Divergent viral fossils in host DNA, development and held-out chromosome"), dx=-108, up=46)
     ax = fig.add_subplot(gA[3]); ax.axis("off"); ax.set_ylim(-0.6, len(ROWS) - 0.4); ax.set_xlim(0, 1)
     ax.axhspan(len(ROWS) - 1.5, len(ROWS) - 0.5, color="#EEF0FA", zorder=0)
     ax.text(1.0, 1.02, "False hits per Mb\ndevelop. / blind", transform=ax.transAxes, ha="right", va="bottom", fontsize=6.4, color=GREYTXT, linespacing=1.3)
@@ -571,7 +577,7 @@ def fig4():
     ax.plot([mx + 6.1, mx + 9.9], [my + 4.9, my + 1.1], color="#9AA1AD", lw=0.5, ls=(0, (2, 2)), zorder=1)
     for sc_ in [(3.4, 2.6), (8.3, 8.4), (1.4, 3.9)]:
         ax.add_patch(Circle((mx + sc_[0], my + sc_[1]), 0.28, fc="#C9C9C9", ec="none"))
-    ax.text(X[1] + 1.6, yc, "Short seeds in a reduced\namino-acid alphabet (navy) and\nin structure letters (teal). Two\nseeds on one diagonal, or a shifted\none, send the pair to alignment.", **cap)
+    ax.text(X[1] + 1.6, yc, "High-specificity seeds in a reduced\namino-acid alphabet (navy) and\nstructure letters (teal), plus dense\npooled embeddings, send top\ncandidates to alignment.", **cap)
     # --- stage 3: three-frame alignment path
     x = X[2] + 1.6; y = Y1 - 10.6
     for fr in range(3):
@@ -611,7 +617,7 @@ def fig4():
         w = 100 * v / tot
         ax.add_patch(Rectangle((x + 0.15, 1.0), w - 0.3, 3.4, fc=col, ec="none"))
         dark = col in (NAVY, "#4C59A8", "#7C87C8")
-        ax.text(x + w / 2, 2.7, f"{name}  {v:.1f} s" if w > 12 else f"{name}\n{v:.1f} s", fontsize=6.6 if w > 12 else 6.2, color="white" if dark else "#111111",
+        ax.text(x + w / 2, 2.7, f"{name}  {v:.1f} s" if w > 20 else f"{name}\n{v:.1f} s", fontsize=6.6 if w > 20 else 6.2, color="white" if dark else "#111111",
                 ha="center", va="center", linespacing=1.1)
         print(f"fig4A stage {name}: {v} s ({100 * v / tot:.1f}%)"); x += w
     print("fig4A stage sum", tot, "wall", st["wall_s"])
@@ -636,14 +642,17 @@ def fig4():
     axb.set_xlabel("Queries per second against Swiss-Prot (log scale)")
     nb = sp["ncbi_blastx"]
     axb.text(-0.72, -0.2, f"Open circle: timed on {nb['n_queries_timed']} queries; all others on {st['n_queries']:,}.\n"
-             f"Index: PARALLAX {st['index_mb'] / 1000:.2f} GB ({st['total_aa'] / 1e6:.1f} M residues, built in {st['build_s']:.0f} s);\n"
+             f"Index: PARALLAX {st['index_mb'] / 1000:.2f} GB ({st['total_aa'] / 1e6:.1f} M residues, built in {st['build_s']:.0f} s, including dense embeddings of every target);\n"
              f"DIAMOND database {DEV['incumbents']['index_times']['sprot_full']['diamond_db_mb'] / 1000:.2f} GB, built in {DEV['incumbents']['index_times']['sprot_full']['diamond_makedb_s']:.0f} s.\n"
              f"Without a GPU (32 cores): encoding {S['cpu_benchmark']['sharded_32core_aa_per_s']:,.0f} residues/s; alignment {S['cpu_benchmark']['avx2_16wide_gcups']:.2f} billion cell updates/s (AVX2).",
              transform=axb.transAxes, fontsize=6.4, color=GREYTXT, va="top", ha="left", linespacing=1.35)
     fsq = sp["diamond_ultra_fs15"]["q_per_s"]
     rB = pq / fsq
-    ptitle(axb, "B", "Swiss-Prot scale: faster than DIAMOND's frameshift mode" if rB > 1.05 else
-           ("Swiss-Prot scale: level with DIAMOND's frameshift mode" if rB > 0.95 else "Swiss-Prot scale: slower than DIAMOND's frameshift mode"), dx=-110, up=27)
+    slowest_dia = min(sp[k]["q_per_s"] for k in sp if k.startswith("diamond"))
+    tB = ("Swiss-Prot: faster than NCBI blastx, slower than DIAMOND" if nb["q_per_s"] < pq < slowest_dia else
+          "Swiss-Prot scale: faster than DIAMOND's frameshift mode" if rB > 1.05 else "Swiss-Prot scale: slower than every other tool" if pq < nb["q_per_s"] else
+          "Swiss-Prot scale: level with DIAMOND's frameshift mode")
+    ptitle(axb, "B", tB, dx=-110, up=27)
     axb.annotate(f"{pq / fsq:.2f}\u00d7 -F 15 mode\n{pq / nb['q_per_s']:.1f}\u00d7 NCBI blastx", (pq, len(rows) - 1 - rows.index("parallax")), xytext=(36, 0), textcoords="offset points",
                  fontsize=6.6, color=NAVY, va="center", ha="left", linespacing=1.3)
     print(f"fig4B ratio vs blastx {pq / nb['q_per_s']:.2f}; fs15/parallax {sp['diamond_ultra_fs15']['q_per_s'] / pq:.2f}")
@@ -651,7 +660,7 @@ def fig4():
     rws = ["parallax", "diamond_ultra_fs15", "diamond_ultra_sensitive", "diamond_sensitive", "mmseqs_s7.5"]
     cols = [("discovery_rate_1e5", "Hit rate\n(E \u2264 10\u207b\u2075)", (0.5, 0.9), [0.5, 0.6, 0.7, 0.8]),
             ("mean_query_cov_1e5", "Query\ncovered", (0.6, 0.9), [0.6, 0.7, 0.8]),
-            ("wall_s", "Wall time (s)", (0, 82), [0, 25, 50, 75])]
+            ("wall_s", "Wall time (s)", (0, 110), [0, 50, 100])]
     x0, wtot, g = 0.655, 0.33, 0.02; wc = (wtot - 2 * g) / 3
     for j, (m, xlab, xlim, ticks) in enumerate(cols):
         a = fig.add_axes([x0 + j * (wc + g), 0.135, wc, 0.30])

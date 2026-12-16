@@ -579,7 +579,7 @@ void fsw3_dual_int16_avx512(
 }
 
 // =============================================================================
-// 2. UNGAPPED DIAGONAL EXTENSION (BIDIRECTIONAL compBias) + STANDARD & LARGE-DB PREFILTERS
+// 2. UNGAPPED DIAGONAL EXTENSION (BIDIRECTIONAL compBias) + UNIFIED PREFILTER
 // =============================================================================
 static inline float ungapped_diag_dual(
     const uint8_t* q_aa, const uint8_t* q_3d, const float* q_al, const float* q_bi,
@@ -627,162 +627,14 @@ static inline float ungapped_diag_dual(
     return (ue > uj) ? ue : uj;
 }
 
-void prefilter_v4_cpp(
-    int32_t W,
-    const int32_t* win_q_idx, const int32_t* win_q_off, const int32_t* win_q_len,
-    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
-    const float* q_alpha_flat, const float* q_bias_flat, const float* q_conf_flat,
-    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat, const uint8_t* t_bias_flat,
-    const float* b62, const float* m3di,
-    const uint8_t* aa2m11, const uint8_t* top3_3di, const float* top3_3di_w,
-    const int64_t* m11_ind, const uint32_t* m11_t, const uint16_t* m11_p,
-    const int64_t* m11s_ind, const uint32_t* m11s_t, const uint16_t* m11s_p,
-    const int64_t* d4_ind, const uint32_t* d4_t, const uint16_t* d4_p,
-    const int64_t* d5s_ind, const uint32_t* d5s_t, const uint16_t* d5s_p,
-    int32_t n_targets, int32_t top_k_out, int32_t max_df, int32_t two_hit_df,
-    float min_u_score, int32_t use_aa, int32_t use_3di,
-    int32_t* cand_t, float* cand_s
-) {
-    for (int64_t i = 0; i < (int64_t)W * top_k_out; ++i) { cand_t[i] = -1; cand_s[i] = 0.0f; }
-    if (W <= 0 || n_targets <= 0) return;
-
-    #pragma omp parallel
-    {
-        std::vector<float> b1_sc(n_targets, 0.0f), b2_sc(n_targets, 0.0f);
-        std::vector<int32_t> b1_diag(n_targets, 0), b2_diag(n_targets, -999999);
-        std::vector<int32_t> seen_stamp(n_targets, 0), last_diag(n_targets, -999999);
-        std::vector<int32_t> hit_stamp(n_targets, 0), hit_diag(n_targets, -999999);
-        std::vector<int32_t> touched(n_targets);
-        int32_t stamp = 0;
-
-        auto process_list = [&](const uint32_t* pt, const uint16_t* pp, int64_t ls, int64_t le,
-                                const uint8_t* q_aa_w, const uint8_t* q_3d_w, const float* q_al_w, const float* q_bi_w,
-                                int32_t q_len, int32_t pos, int32_t q_aa_pos, int32_t& n_touched) {
-            int64_t df = le - ls;
-            if (df <= 0 || df > max_df) return;
-            bool need_two_hit = (df > two_hit_df);
-            for (int64_t idx = ls; idx < le; ++idx) {
-                int32_t tid = (int32_t)pt[idx], tpos = (int32_t)pp[idx], diag = q_aa_pos - tpos;
-                if (need_two_hit) {
-                    if (hit_stamp[tid] != stamp) { hit_stamp[tid] = stamp; hit_diag[tid] = diag; continue; }
-                    int32_t ddh = std::abs(diag - hit_diag[tid]); hit_diag[tid] = diag;
-                    if (ddh > 24) continue;
-                }
-                if (seen_stamp[tid] == stamp && std::abs(diag - last_diag[tid]) <= 2) continue;
-                int64_t ts = t_offsets[tid], te = t_offsets[tid + 1];
-                const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
-                float u = ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
-                                             t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di);
-                if (seen_stamp[tid] != stamp) {
-                    seen_stamp[tid] = stamp; b1_sc[tid] = u; b1_diag[tid] = diag;
-                    b2_sc[tid] = 0.0f; b2_diag[tid] = -999999; last_diag[tid] = diag;
-                    touched[n_touched++] = tid;
-                } else {
-                    last_diag[tid] = diag;
-                    int32_t dd1 = std::abs(diag - b1_diag[tid]);
-                    if (dd1 <= 3) { if (u > b1_sc[tid]) { b1_sc[tid] = u; b1_diag[tid] = diag; } }
-                    else if (dd1 <= 60) {
-                        if (u > b1_sc[tid]) { b2_sc[tid] = b1_sc[tid]; b2_diag[tid] = b1_diag[tid]; b1_sc[tid] = u; b1_diag[tid] = diag; }
-                        else if (u > b2_sc[tid]) { b2_sc[tid] = u; b2_diag[tid] = diag; }
-                    } else if (u > b1_sc[tid]) { b1_sc[tid] = u; b1_diag[tid] = diag; b2_sc[tid] = 0.0f; b2_diag[tid] = -999999; }
-                }
-            }
-        };
-
-        #pragma omp for schedule(dynamic, 8)
-        for (int32_t wi = 0; wi < W; ++wi) {
-            ++stamp; int32_t n_touched = 0;
-            int32_t qi = win_q_idx[wi], q_off = win_q_off[wi], q_len = win_q_len[wi];
-            int64_t qs = q_offsets[qi] + q_off;
-            const uint8_t* q_aa_w = q_aa_flat + qs; const uint8_t* q_3d_w = q_3di_flat + qs;
-            const float* q_al_w = q_alpha_flat + qs; const float* q_bi_w = q_bias_flat + qs; const float* q_cf_w = q_conf_flat + qs;
-
-            if (use_aa && q_len >= 18) {
-                for (int32_t pos = 0; pos < q_len - 15; ++pos) {
-                    int c0 = aa2m11[q_aa_w[pos]]; if (c0 >= 11) continue;
-                    int c1 = aa2m11[q_aa_w[pos + 3]]; if (c1 >= 11) continue;
-                    int c2 = aa2m11[q_aa_w[pos + 6]], c3 = aa2m11[q_aa_w[pos + 9]];
-                    int c4 = aa2m11[q_aa_w[pos + 12]], c5 = aa2m11[q_aa_w[pos + 15]];
-                    int32_t q_aa_pos = pos / 3;
-                    if (c2 < 11 && c3 < 11 && c4 < 11) {
-                        int32_t k1 = (((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4;
-                        process_list(m11_t, m11_p, m11_ind[k1], m11_ind[k1 + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos, n_touched);
-                    }
-                    if (c3 < 11 && c4 < 11 && c5 < 11) {
-                        int32_t k2 = (((c0 * 11 + c1) * 11 + c3) * 11 + c4) * 11 + c5;
-                        process_list(m11s_t, m11s_p, m11s_ind[k2], m11s_ind[k2 + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos, n_touched);
-                    }
-                }
-            }
-            if (use_3di && q_len >= 15) {
-                for (int32_t pos = 0; pos < q_len - 12; ++pos) {
-                    if (q_aa_w[pos] >= 20 || q_aa_w[pos + 3] >= 20 || q_aa_w[pos + 6] >= 20 || q_aa_w[pos + 9] >= 20) continue;
-                    float cm = 0.25f * (q_cf_w[pos] + q_cf_w[pos + 3] + q_cf_w[pos + 6] + q_cf_w[pos + 9]);
-                    if (cm < 0.25f) continue;
-                    int s0 = q_3d_w[pos], s1 = q_3d_w[pos + 3], s2 = q_3d_w[pos + 6], s3 = q_3d_w[pos + 9];
-                    int32_t q_aa_pos = pos / 3;
-                    int32_t k0 = ((s0 * 20 + s1) * 20 + s2) * 20 + s3;
-                    process_list(d4_t, d4_p, d4_ind[k0], d4_ind[k0 + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos, n_touched);
-                    if (top3_3di_w[s0 * 3] >= 0.35f) {
-                        int32_t ka = (((int)top3_3di[s0 * 3] * 20 + s1) * 20 + s2) * 20 + s3;
-                        process_list(d4_t, d4_p, d4_ind[ka], d4_ind[ka + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos, n_touched);
-                    }
-                    if (top3_3di_w[s1 * 3] >= 0.35f) {
-                        int32_t ka = ((s0 * 20 + (int)top3_3di[s1 * 3]) * 20 + s2) * 20 + s3;
-                        process_list(d4_t, d4_p, d4_ind[ka], d4_ind[ka + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos, n_touched);
-                    }
-                    if (top3_3di_w[s2 * 3] >= 0.35f) {
-                        int32_t ka = ((s0 * 20 + s1) * 20 + (int)top3_3di[s2 * 3]) * 20 + s3;
-                        process_list(d4_t, d4_p, d4_ind[ka], d4_ind[ka + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos, n_touched);
-                    }
-                    if (top3_3di_w[s3 * 3] >= 0.35f) {
-                        int32_t ka = ((s0 * 20 + s1) * 20 + s2) * 20 + (int)top3_3di[s3 * 3];
-                        process_list(d4_t, d4_p, d4_ind[ka], d4_ind[ka + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos, n_touched);
-                    }
-                    if (q_aa_w[pos + 12] < 20) {
-                        int s4 = q_3d_w[pos + 12];
-                        int32_t ksp = ((s0 * 20 + s1) * 20 + s3) * 20 + s4;
-                        process_list(d5s_t, d5s_p, d5s_ind[ksp], d5s_ind[ksp + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos, n_touched);
-                    }
-                }
-            }
-
-            int32_t* bt = cand_t + (int64_t)wi * top_k_out;
-            float* bs = cand_s + (int64_t)wi * top_k_out;
-            int32_t nk = 0, mi = 0; float mv = 0.0f;
-            for (int32_t ti_i = 0; ti_i < n_touched; ++ti_i) {
-                int32_t tid = touched[ti_i];
-                float sc = b1_sc[tid] + (b2_sc[tid] > 2.8f ? 0.65f * b2_sc[tid] : 0.0f);
-                if (sc < min_u_score) continue;
-                if (nk < top_k_out) {
-                    bt[nk] = tid; bs[nk] = sc; ++nk;
-                    if (nk == top_k_out) { mv = bs[0]; mi = 0; for (int32_t k = 1; k < top_k_out; ++k) if (bs[k] < mv) { mv = bs[k]; mi = k; } }
-                } else if (sc > mv) {
-                    bt[mi] = tid; bs[mi] = sc; mv = bs[0]; mi = 0;
-                    for (int32_t k = 1; k < top_k_out; ++k) if (bs[k] < mv) { mv = bs[k]; mi = k; }
-                }
-            }
-        }
-    }
-}
 
 // =============================================================================
-// 2B. LARGE-DB HIGH-SPECIFICITY PREFILTER (>50k targets, e.g. 571k Swiss-Prot):
-//     6-AA Murphy-11 (`111111` + spaced `1101111`, 1,771,561 buckets)
-//     + 5-3Di (`11111`, 3,200,000 buckets) -> 11x-20x shorter lists, ZERO family starvation!
+// 2. UNIFIED 1-HIT DUAL-ALPHABET PREFILTER (ALL DATABASE SIZES)
+//    One single 6-M11 (111111 + 1101111) + 5-3Di (11111 + 110111) index across
+//    all database sizes using uniform 1-hit seeding (compact L2 open-addressing
+//    scoring table) and smooth continuous secondary-diagonal accumulation.
 // =============================================================================
-
-// =============================================================================
-// 2B. COMPACT EXACT 2-HIT + L2-RESIDENT SCORING HASH TABLE PREFILTER
-//     Replaces 9 x n_targets (~20.5 MB/thread) with ONE compact 4B/target exact
-//     2-hit array (zero hash-collision evictions!) + compact L2 scoring hash table.
-// =============================================================================
-struct TwoHitExact {
-    uint16_t stamp;
-    int16_t diag;
-};
-
-struct LargePrefSlot {
+struct PrefSlot {
     int32_t tid;
     int32_t seen_stamp;
     int32_t last_diag;
@@ -797,17 +649,18 @@ static inline uint32_t _hash_tid(int32_t tid) {
     return (x >> 16) ^ x;
 }
 
-void prefilter_v5_large_cpp(
+void prefilter_unified_cpp(
     int32_t W,
     const int32_t* win_q_idx, const int32_t* win_q_off, const int32_t* win_q_len,
     const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
-    const float* q_alpha_flat, const float* q_bias_flat, const float* q_conf_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
     const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat, const uint8_t* t_bias_flat,
     const float* b62, const float* m3di, const uint8_t* aa2m11,
     const int64_t* m6_ind, const uint32_t* m6_t, const uint16_t* m6_p,
     const int64_t* m6s_ind, const uint32_t* m6s_t, const uint16_t* m6s_p,
     const int64_t* d5_ind, const uint32_t* d5_t, const uint16_t* d5_p,
-    int32_t n_targets, int32_t top_k_out, int32_t max_df, int32_t two_hit_df,
+    const int64_t* d5s_ind, const uint32_t* d5s_t, const uint16_t* d5s_p,
+    int32_t n_targets, int32_t top_k_out, int32_t max_df,
     float min_u_score, int32_t use_aa, int32_t use_3di,
     int32_t* cand_t, float* cand_s
 ) {
@@ -816,15 +669,9 @@ void prefilter_v5_large_cpp(
 
     #pragma omp parallel
     {
-        // Exact 4B/target 2-hit filter (zero collision evictions -> 100% lossless vs full arrays!)
-        std::vector<TwoHitExact> flt((size_t)n_targets);
-        for (int32_t i = 0; i < n_targets; ++i) { flt[i].stamp = 0; flt[i].diag = 0; }
-        uint16_t flt_stamp = 0;
-
-        // Compact L2-resident scoring hash table (only holds targets that PASS 2-hit -> ~500-2,000 entries!)
         uint32_t cap = 4096u;
         uint32_t mask = cap - 1u;
-        std::vector<LargePrefSlot> tbl(cap);
+        std::vector<PrefSlot> tbl(cap);
         for (uint32_t i = 0; i < cap; ++i) { tbl[i].tid = -1; tbl[i].seen_stamp = 0; }
         std::vector<int32_t> touched_idx;
         touched_idx.reserve(2048);
@@ -834,7 +681,7 @@ void prefilter_v5_large_cpp(
         auto grow_table = [&]() {
             uint32_t new_cap = cap * 2u;
             uint32_t new_mask = new_cap - 1u;
-            std::vector<LargePrefSlot> ntbl(new_cap);
+            std::vector<PrefSlot> ntbl(new_cap);
             for (uint32_t i = 0; i < new_cap; ++i) { ntbl[i].tid = -1; ntbl[i].seen_stamp = 0; }
             touched_idx.clear();
             for (uint32_t i = 0; i < cap; ++i) {
@@ -850,11 +697,11 @@ void prefilter_v5_large_cpp(
             mask = new_mask;
         };
 
-        auto find_or_insert = [&](int32_t tid) -> LargePrefSlot* {
+        auto find_or_insert = [&](int32_t tid) -> PrefSlot* {
             if (used_entries * 5u >= cap * 3u) grow_table();
             uint32_t h = _hash_tid(tid) & mask;
             while (true) {
-                LargePrefSlot& sl = tbl[h];
+                PrefSlot& sl = tbl[h];
                 if (sl.seen_stamp != stamp) {
                     sl.tid = tid;
                     sl.seen_stamp = 0;
@@ -871,21 +718,9 @@ void prefilter_v5_large_cpp(
                                 int32_t q_len, int32_t pos, int32_t q_aa_pos) {
             int64_t df = le - ls;
             if (df <= 0 || df > max_df) return;
-            bool need_two_hit = (df > two_hit_df);
             for (int64_t idx = ls; idx < le; ++idx) {
                 int32_t tid = (int32_t)pt[idx], tpos = (int32_t)pp[idx], diag = q_aa_pos - tpos;
-                if (need_two_hit) {
-                    TwoHitExact& bh = flt[tid];
-                    int16_t d16 = (int16_t)std::max(-32000, std::min(32000, diag));
-                    if (bh.stamp != flt_stamp) {
-                        bh.stamp = flt_stamp; bh.diag = d16;
-                        continue;
-                    }
-                    int32_t ddh = std::abs((int32_t)d16 - (int32_t)bh.diag);
-                    bh.diag = d16;
-                    if (ddh > 24) continue;
-                }
-                LargePrefSlot* sl = find_or_insert(tid);
+                PrefSlot* sl = find_or_insert(tid);
                 if (sl->seen_stamp == stamp && std::abs(diag - sl->last_diag) <= 2) continue;
                 int64_t ts = t_offsets[tid], te = t_offsets[tid + 1];
                 const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
@@ -898,11 +733,14 @@ void prefilter_v5_large_cpp(
                 } else {
                     sl->last_diag = diag;
                     int32_t dd1 = std::abs(diag - sl->b1_diag);
-                    if (dd1 <= 3) { if (u > sl->b1_sc) { sl->b1_sc = u; sl->b1_diag = diag; } }
-                    else if (dd1 <= 60) {
+                    if (dd1 <= 3) {
+                        if (u > sl->b1_sc) { sl->b1_sc = u; sl->b1_diag = diag; }
+                    } else if (dd1 <= 60) {
                         if (u > sl->b1_sc) { sl->b2_sc = sl->b1_sc; sl->b1_sc = u; sl->b1_diag = diag; }
                         else if (u > sl->b2_sc) { sl->b2_sc = u; }
-                    } else if (u > sl->b1_sc) { sl->b1_sc = u; sl->b1_diag = diag; sl->b2_sc = 0.0f; }
+                    } else if (u > sl->b1_sc) {
+                        sl->b1_sc = u; sl->b1_diag = diag; sl->b2_sc = 0.0f;
+                    }
                 }
             }
         };
@@ -910,42 +748,45 @@ void prefilter_v5_large_cpp(
         #pragma omp for schedule(dynamic, 4)
         for (int32_t wi = 0; wi < W; ++wi) {
             ++stamp;
-            if (++flt_stamp == 0) {
-                for (int32_t i = 0; i < n_targets; ++i) flt[i].stamp = 0;
-                flt_stamp = 1;
-            }
             used_entries = 0;
             touched_idx.clear();
             int32_t qi = win_q_idx[wi], q_off = win_q_off[wi], q_len = win_q_len[wi];
             int64_t qs = q_offsets[qi] + q_off;
             const uint8_t* q_aa_w = q_aa_flat + qs; const uint8_t* q_3d_w = q_3di_flat + qs;
-            const float* q_al_w = q_alpha_flat + qs; const float* q_bi_w = q_bias_flat + qs; const float* q_cf_w = q_conf_flat + qs;
+            const float* q_al_w = q_alpha_flat + qs; const float* q_bi_w = q_bias_flat + qs;
 
-            if (use_aa && q_len >= 21) {
-                for (int32_t pos = 0; pos < q_len - 18; ++pos) {
+            if (use_aa && q_len >= 18) {
+                for (int32_t pos = 0; pos < q_len - 15; ++pos) {
                     int c0 = aa2m11[q_aa_w[pos]]; if (c0 >= 11) continue;
                     int c1 = aa2m11[q_aa_w[pos + 3]]; if (c1 >= 11) continue;
                     int c2 = aa2m11[q_aa_w[pos + 6]], c3 = aa2m11[q_aa_w[pos + 9]];
-                    int c4 = aa2m11[q_aa_w[pos + 12]], c5 = aa2m11[q_aa_w[pos + 15]], c6 = aa2m11[q_aa_w[pos + 18]];
+                    int c4 = aa2m11[q_aa_w[pos + 12]], c5 = aa2m11[q_aa_w[pos + 15]];
                     int32_t q_aa_pos = pos / 3;
                     if (c2 < 11 && c3 < 11 && c4 < 11 && c5 < 11) {
                         int32_t k1 = ((((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4) * 11 + c5;
                         process_list(m6_t, m6_p, m6_ind[k1], m6_ind[k1 + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos);
                     }
-                    if (c3 < 11 && c4 < 11 && c5 < 11 && c6 < 11) {
-                        int32_t k2 = ((((c0 * 11 + c1) * 11 + c3) * 11 + c4) * 11 + c5) * 11 + c6;
-                        process_list(m6s_t, m6s_p, m6s_ind[k2], m6s_ind[k2 + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos);
+                    if (pos + 18 < q_len) {
+                        int c6 = aa2m11[q_aa_w[pos + 18]];
+                        if (c3 < 11 && c4 < 11 && c5 < 11 && c6 < 11) {
+                            int32_t k2 = ((((c0 * 11 + c1) * 11 + c3) * 11 + c4) * 11 + c5) * 11 + c6;
+                            process_list(m6s_t, m6s_p, m6s_ind[k2], m6s_ind[k2 + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos);
+                        }
                     }
                 }
             }
             if (use_3di && q_len >= 15) {
                 for (int32_t pos = 0; pos < q_len - 12; ++pos) {
                     if (q_aa_w[pos] >= 20 || q_aa_w[pos + 3] >= 20 || q_aa_w[pos + 6] >= 20 || q_aa_w[pos + 9] >= 20 || q_aa_w[pos + 12] >= 20) continue;
-                    float cm = 0.2f * (q_cf_w[pos] + q_cf_w[pos + 3] + q_cf_w[pos + 6] + q_cf_w[pos + 9] + q_cf_w[pos + 12]);
-                    if (cm < 0.25f) continue;
                     int s0 = q_3d_w[pos], s1 = q_3d_w[pos + 3], s2 = q_3d_w[pos + 6], s3 = q_3d_w[pos + 9], s4 = q_3d_w[pos + 12];
+                    int32_t q_aa_pos = pos / 3;
                     int32_t k5 = (((s0 * 20 + s1) * 20 + s2) * 20 + s3) * 20 + s4;
-                    process_list(d5_t, d5_p, d5_ind[k5], d5_ind[k5 + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, pos / 3);
+                    process_list(d5_t, d5_p, d5_ind[k5], d5_ind[k5 + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos);
+                    if (pos + 15 < q_len && q_aa_w[pos + 15] < 20) {
+                        int s5 = q_3d_w[pos + 15];
+                        int32_t k5s = (((s0 * 20 + s1) * 20 + s3) * 20 + s4) * 20 + s5;
+                        process_list(d5s_t, d5s_p, d5s_ind[k5s], d5s_ind[k5s + 1], q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_aa_pos);
+                    }
                 }
             }
 
@@ -953,8 +794,10 @@ void prefilter_v5_large_cpp(
             float* bs = cand_s + (int64_t)wi * top_k_out;
             int32_t nk = 0, mi = 0; float mv = 0.0f;
             for (int32_t slot_i : touched_idx) {
-                const LargePrefSlot& sl = tbl[(uint32_t)slot_i];
-                float sc = sl.b1_sc + (sl.b2_sc > 2.8f ? 0.65f * sl.b2_sc : 0.0f);
+                const PrefSlot& sl = tbl[(uint32_t)slot_i];
+                // Smooth C-infinity secondary-diagonal contribution (zero step cliff at 2.8)
+                float b2 = sl.b2_sc;
+                float sc = sl.b1_sc + 0.65f * (b2 * b2) / (b2 + 2.8f);
                 if (sc < min_u_score) continue;
                 if (nk < top_k_out) {
                     bt[nk] = sl.tid; bs[nk] = sc; ++nk;
@@ -970,8 +813,6 @@ void prefilter_v5_large_cpp(
 
 // =============================================================================
 // 3. FAST 1-BYTE/CELL L1-RING-BUFFER EXACT 3-STATE GOTOH AFFINE-GAP TRACEBACK
-//    Eliminates 12 B/cell H/E/I 2D matrix allocations (13x less memory traffic!)
-//    Bit-exact to full 2D 3-state Gotoh traceback!
 // =============================================================================
 void fsw3_v2_traceback_batch_cpp(
     int32_t P,
@@ -989,7 +830,6 @@ void fsw3_v2_traceback_batch_cpp(
     const bool has_tb = (t_bias_flat != nullptr);
     #pragma omp parallel
     {
-        // Only 8-row L1-resident ring buffers for H & I (~12 KB each!) + compact 1-byte bt matrix!
         std::vector<float> H_ring, I_ring;
         std::vector<uint8_t> bt;
 
@@ -1041,7 +881,6 @@ void fsw3_v2_traceback_batch_cpp(
                 const bool has_m2 = (i >= 2), has_m3 = (i >= 3), has_m4 = (i >= 4);
 
                 if (aa < 20 && !(al > 0.0f)) {
-                    // Ultra-fast branchless Evo-only inner loop
                     for (int32_t j = 1; j <= Lt; ++j) {
                         int32_t jm1 = j - 1;
                         int ta = t_aa[jm1];
@@ -1158,8 +997,8 @@ void fsw3_v2_traceback_batch_cpp(
 }
 
 // =============================================================================
-// 4. COMPILED C++ OPENMP SAFEGUARDED NEWTON-RAPHSON YU-ALTSCHUL SOLVER (~30x FASTER!)
-//    Bit-exact to Numba bisection (<1e-5) using exact MGF convexity short-circuit!
+// 4. UNGATED CONTINUOUS C++ OPENMP NEWTON-RAPHSON YU-ALTSCHUL SOLVER
+//    Zero KL gate: evaluates exact MGF convexity M_qt(lam_bg) <= 1.0 on every pair.
 // =============================================================================
 static inline double _mgf_root_newton_cpp(const double* pi_q, const float* t_pssm, int32_t Lt) {
     double exp_s = 0.0;
@@ -1170,7 +1009,8 @@ static inline double _mgf_root_newton_cpp(const double* pi_q, const float* t_pss
         exp_s += re;
     }
     exp_s /= (double)Lt;
-    if (exp_s >= -0.02) return 0.05;
+    // Exact Karlin-Altschul mathematical domain boundary: positive root exists iff E[S] < 0
+    if (exp_s >= -1e-6) return 0.05;
 
     double lo = 0.02, hi = 3.0;
     double x = 0.90;
@@ -1221,7 +1061,9 @@ void solve_yu_altschul_batch_cpp(
             int32_t si = pair_q_idx[k], ti = pair_t_idx[k];
             int64_t qs = q_offsets[si] + pair_q_off[k];
             int32_t Lq = pair_q_len[k];
-            if (Lq < 12) { out[k] = lam0; continue; }
+            int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
+            int32_t Lt = (int32_t)(te - ts);
+            if (Lq <= 0 || Lt <= 0) { out[k] = lam0; continue; }
 
             double q_cnt[20] = {0.0};
             double q_n = 0.0;
@@ -1230,24 +1072,16 @@ void solve_yu_altschul_batch_cpp(
                 int a = qa[ii];
                 if (a < 20) { q_cnt[a] += 1.0; q_n += 1.0; }
             }
-            if (q_n < 12.0) { out[k] = lam0; continue; }
+            if (q_n <= 0.0) { out[k] = lam0; continue; }
 
-            double l_eff = is_protein ? std::max(12.0, q_n) : std::max(12.0, q_n / 3.0);
-            double sq = std::sqrt(l_eff);
+            // Continuous Dirichlet empirical-Bayes shrinkage toward AA_BG_PROBS (no KL gate!)
+            double l_eff = is_protein ? q_n : (q_n / 3.0);
+            double sq = std::sqrt(std::max(1.0, l_eff));
             double beta = sq / (l_eff + sq);
             double omb = 1.0 - beta;
             double pi_q[20];
-            double kl_bg = 0.0;
-            for (int a = 0; a < 20; ++a) {
-                double pa = omb * (q_cnt[a] / q_n) + beta * bg[a];
-                pi_q[a] = pa;
-                if (pa > 1e-12) kl_bg += pa * std::log(pa / std::max(1e-6, bg[a]));
-            }
-            if (kl_bg < 0.18) { out[k] = lam0; continue; }
+            for (int a = 0; a < 20; ++a) pi_q[a] = omb * (q_cnt[a] / q_n) + beta * bg[a];
 
-            int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
-            int32_t Lt = (int32_t)(te - ts);
-            if (Lt < 8) { out[k] = lam0; continue; }
             if (t_pssm.size() < (size_t)Lt * 20) t_pssm.resize((size_t)Lt * 20);
             for (int32_t j = 0; j < Lt; ++j) {
                 int ta = t_aa_flat[ts + j]; if (ta >= 20) ta = 0;
@@ -1262,9 +1096,9 @@ void solve_yu_altschul_batch_cpp(
             }
 
             double lam_bg = _mgf_root_newton_cpp(bg, t_pssm.data(), Lt);
-            if (lam_bg <= 0.05) { out[k] = lam0; continue; }
+            if (lam_bg <= 1e-6) { out[k] = lam0; continue; }
 
-            // Exact MGF convexity short-circuit: lam_qt < lam_bg iff M_qt(lam_bg) > 1.0!
+            // Exact MGF convexity short-circuit: lam_qt < lam_bg iff M_qt(lam_bg) > 1.0
             double mgf_at_bg = 0.0;
             for (int32_t j = 0; j < Lt; ++j) {
                 const float* row = t_pssm.data() + (size_t)j * 20;
@@ -1286,7 +1120,9 @@ void solve_yu_altschul_batch_cpp(
 }
 
 // =============================================================================
-// 5. COMPILED C++ OPENMP CONTINUOUS PRODUCT-MGF JOINT COMPOSITIONAL SOLVER
+// 5. UNGATED CONTINUOUS C++ OPENMP PRODUCT-MGF JOINT COMPOSITIONAL SOLVER
+//    Zero length cutoffs (no Lt < 30, Lq < 90, or q_n < 25 gates!): Dirichlet
+//    empirical-Bayes shrinkage smoothly approaches background at small lengths.
 // =============================================================================
 static inline double _prod_mgf_root_cpp(
     const double* pi_qa, const double* pi_ta, const float* b62,
@@ -1303,7 +1139,7 @@ static inline double _prod_mgf_root_cpp(
             e3 += pq3 * pi_t3[b] * ((double)mr[b] - bias_shift);
         }
     }
-    if (om * ea + al * e3 >= -0.02) return 0.05;
+    if (om * ea + al * e3 >= -1e-6) return 0.05;
     double lo = 0.02, hi = 3.0;
     for (int it = 0; it < 36; ++it) {
         double mid = 0.5 * (lo + hi);
@@ -1334,10 +1170,10 @@ void solve_joint_product_mgf_ya_cpp(
 ) {
     if (P <= 0) return;
     const bool has_tb = (t_bias_flat != nullptr);
-    constexpr int N_G = 34;
+    constexpr int N_G = 59; // al in [0.00, 0.58] step 0.01 (covers all valid alpha continuously)
     double lam_bg_lut[N_G], ma_bg_lut[N_G], exp3_lut[N_G][400];
     for (int gi = 0; gi < N_G; ++gi) {
-        double al_g = 0.25 + 0.01 * gi;
+        double al_g = 0.01 * gi;
         double lb = _prod_mgf_root_cpp(aa_bg_f64, aa_bg_f64, b62, bg3_f64, bg3_f64, m3di, 0.0, al_g);
         lam_bg_lut[gi] = lb;
         double ma = 0.0, om = 1.0 - al_g;
@@ -1358,7 +1194,7 @@ void solve_joint_product_mgf_ya_cpp(
         int32_t Lq = pair_q_len[k];
         int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
         int32_t Lt = (int32_t)(te - ts);
-        if (Lt < 30 || Lq < 90) continue;
+        if (Lt <= 0 || Lq <= 0) continue;
 
         int best_ph = 0; double best_al = -1.0;
         for (int ph = 0; ph < 3; ++ph) {
@@ -1369,12 +1205,12 @@ void solve_joint_product_mgf_ya_cpp(
         double q_cnt[20] = {0.0}, q_n = 0.0, al_sum = 0.0, qb_sum = 0.0;
         for (int32_t pos = best_ph; pos < Lq; pos += 3) {
             int64_t p = qs + pos;
-            if (q_aa_flat[p] < 20 && (double)q_alpha_flat[p] > 0.05) {
+            if (q_aa_flat[p] < 20) {
                 q_cnt[q_3di_flat[p]] += 1.0; q_n += 1.0;
                 al_sum += (double)q_alpha_flat[p]; qb_sum += (double)q_bias_flat[p];
             }
         }
-        if (q_n < 25.0) continue;
+        if (q_n <= 0.0) continue;
         double sq_q = std::sqrt(q_n), bq = sq_q / (q_n + sq_q), ombq = 1.0 - bq;
         double pq[20];
         for (int a = 0; a < 20; ++a) pq[a] = ombq * (q_cnt[a] / q_n) + bq * bg3_f64[a];
@@ -1388,10 +1224,10 @@ void solve_joint_product_mgf_ya_cpp(
         double pt[20];
         for (int a = 0; a < 20; ++a) pt[a] = ombt * (t_cnt[a] / dLt) + bt * bg3_f64[a];
 
-        double al_bar = std::min(0.58, std::max(0.25, al_sum / q_n));
-        int gi = (int)std::lround((al_bar - 0.25) * 100.0);
+        double al_bar = std::min(0.58, std::max(0.0, al_sum / q_n));
+        int gi = (int)std::lround(al_bar * 100.0);
         if (gi < 0) gi = 0; else if (gi >= N_G) gi = N_G - 1;
-        double al_g = 0.25 + 0.01 * gi;
+        double al_g = 0.01 * gi;
         double lam_bg_al = lam_bg_lut[gi];
         double mean_bias = has_tb ? (0.5 * (qb_sum / q_n + tb_sum / dLt)) : (qb_sum / q_n);
 
