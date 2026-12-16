@@ -110,13 +110,14 @@ __global__ void fsw3_dual_warp_h2_kernel(
 
                 float se = -10000.0f, sj = -10000.0f;
                 if (active_j) {
-                    if (aa < 20) {
-                        float s_evo = 0.0f;
-                        if (ta < 20) {
-                            const float* rr = c_rvq_T + aa * 64;
-                            s_evo = c_b62_T[aa * 20 + ta]
-                                + rr[r0] + rr[16 + r1] + rr[32 + r2] + rr[48 + r3];
-                        }
+                    if (aa == 20 || ta == 20) {
+                        se = stop_pen; sj = stop_pen;
+                    } else if (aa >= 20 || ta >= 20) {
+                        se = -0.25f; sj = -0.25f;
+                    } else {
+                        const float* rr = c_rvq_T + aa * 64;
+                        float s_evo = c_b62_T[aa * 20 + ta]
+                            + rr[r0] + rr[16 + r1] + rr[32 + r2] + rr[48 + r3];
                         se = s_evo;
                         if (compute_jnt) {
                             float al = q_alpha_flat[qp];
@@ -130,10 +131,6 @@ __global__ void fsw3_dual_warp_h2_kernel(
                         } else {
                             sj = s_evo;
                         }
-                    } else if (aa == 20) {
-                        se = stop_pen; sj = stop_pen;
-                    } else {
-                        se = -0.25f; sj = -0.25f;
                     }
                 }
                 __half2 v_s = __floats2half2_rn(se, sj);
@@ -277,13 +274,14 @@ __global__ void fsw3_traceback_warp_kernel(
 
                 float s_ij = NEG_INF;
                 if (active_j) {
-                    if (aa < 20) {
-                        float s_evo = 0.0f;
-                        if (ta < 20) {
-                            const float* rr = c_rvq_T + aa * 64;
-                            s_evo = c_b62_T[aa * 20 + ta]
-                                + rr[r0] + rr[16 + r1] + rr[32 + r2] + rr[48 + r3];
-                        }
+                    if (aa == 20 || ta == 20) {
+                        s_ij = stop_pen;
+                    } else if (aa >= 20 || ta >= 20) {
+                        s_ij = -0.25f;
+                    } else {
+                        const float* rr = c_rvq_T + aa * 64;
+                        float s_evo = c_b62_T[aa * 20 + ta]
+                            + rr[r0] + rr[16 + r1] + rr[32 + r2] + rr[48 + r3];
                         if (use_jnt) {
                             float al = q_alpha_flat[qp];
                             if (al > 0.0f) {
@@ -292,8 +290,7 @@ __global__ void fsw3_traceback_warp_kernel(
                                 s_ij = (1.0f - al) * s_evo + al * s3;
                             } else s_ij = s_evo;
                         } else s_ij = s_evo;
-                    } else if (aa == 20) s_ij = stop_pen;
-                    else s_ij = -0.25f;
+                    }
                 }
 
                 float in_h = 0.0f, in_e = NEG_INF;
@@ -900,3 +897,5 @@ extern "C" int parallax_cuda_prefilter_unified(
     if (err != cudaSuccess) return (int)err;
     return (int)cudaDeviceSynchronize();
 }
+
+extern "C" int32_t parallax_native_abi_version() { return 7; }

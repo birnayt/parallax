@@ -1,4 +1,4 @@
-"""PARALLAX v0.6 Unified 2-Strand Native 3-Phase Frameshift + Stop-Codon-Tolerant Smith-Waterman DP.
+"""PARALLAX v0.7 Unified 2-Strand Native 3-Phase Frameshift + Stop-Codon-Tolerant Smith-Waterman DP.
 Supports bidirectional 3Di compositional bias (query + target, 1 B/res) across:
   1) __half2 packed CUDA warp-shuffle dual-channel kernel (`libparallax_cuda.so`) on NVIDIA GPUs
   2) 32-wide AVX-512 int16 OpenMP dual-channel kernel (`libparallax_fast.so`) with portable OpenMP fallback
@@ -108,20 +108,21 @@ def fsw3_score_pair_numba(
         E = -1e9; H[cur, 0] = 0.0; I_buf[cur, 0] = -1e9
         for j in range(1, Lt + 1):
             jm1 = j - 1
-            if aa < 20:
-                ta = int(taa[jm1]); s_evo = 0.0
-                if ta < 20:
-                    s_evo = (
-                        b62[ta, aa] + rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
-                        + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
-                    )
+            ta = int(taa[jm1])
+            if aa == 20 or ta == 20:
+                s_ij = stop_pen
+            elif aa >= 20 or ta >= 20:
+                s_ij = -0.25
+            else:
+                s_evo = (
+                    b62[ta, aa] + rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
+                    + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
+                )
                 if al > 0.0:
                     bi = (0.5 * (qbi + tbi[jm1])) if has_tb else qbi
                     s_ij = one_m_al * s_evo + al * (m3di[q3, int(t3d[jm1])] - bi)
                 else:
                     s_ij = s_evo
-            elif aa == 20: s_ij = stop_pen
-            else: s_ij = -0.25
 
             prev_m = 0.0
             if has_m3 and H[im3, jm1] > prev_m: prev_m = H[im3, jm1]
@@ -187,20 +188,21 @@ def fsw3_traceback_pair_numba(
         al = q_alpha[i]; one_m_al = 1.0 - al; qbi = q_bias[i]
         for j in range(1, Lt + 1):
             jm1 = j - 1
-            if aa < 20:
-                ta = int(t_aa[jm1]); s_evo = 0.0
-                if ta < 20:
-                    s_evo = (
-                        b62[ta, aa] + rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
-                        + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
-                    )
+            ta = int(t_aa[jm1])
+            if aa == 20 or ta == 20:
+                s_ij = stop_pen
+            elif aa >= 20 or ta >= 20:
+                s_ij = -0.25
+            else:
+                s_evo = (
+                    b62[ta, aa] + rvq_cb[0, r0[jm1], aa] + rvq_cb[1, r1[jm1], aa]
+                    + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
+                )
                 if al > 0.0:
                     bi_v = (0.5 * (qbi + float(t_bias_u8[jm1]) * 0.02)) if has_tb else qbi
                     s_ij = one_m_al * s_evo + al * (m3di[q3, int(t_3di[jm1])] - bi_v)
                 else:
                     s_ij = s_evo
-            elif aa == 20: s_ij = stop_pen
-            else: s_ij = -0.25
             prev_m = 0.0; m_src = 1
             if i >= 3 and H[i - 3, jm1] > prev_m: prev_m = H[i - 3, jm1]; m_src = 1
             if i >= 2 and H[i - 2, jm1] - fs > prev_m: prev_m = H[i - 2, jm1] - fs; m_src = 2
@@ -286,9 +288,19 @@ def fsw3_traceback_batch_numba(
 _DUAL_LIB = None
 _HAS_CPP_TB = False
 _FAST_SO = Path(__file__).with_name("libparallax_fast.so")
+_NATIVE_ABI_VERSION = 7
+def _check_abi(lib) -> bool:
+    fn = getattr(lib, "parallax_native_abi_version", None)
+    if fn is None: return False
+    fn.restype = ctypes.c_int32
+    return int(fn()) == _NATIVE_ABI_VERSION
+
 if _FAST_SO.exists():
     try:
-        _DUAL_LIB = ctypes.CDLL(str(_FAST_SO))
+        _cand = ctypes.CDLL(str(_FAST_SO))
+        if not _check_abi(_cand):
+            raise OSError("Stale libparallax_fast.so ABI (re-run `parallax build-native`)")
+        _DUAL_LIB = _cand
         _DUAL_LIB.fsw3_dual_int16_avx512.argtypes = [
             ctypes.c_int32,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -316,7 +328,10 @@ _CUDA_TABLES_KEY = None
 _CUDA_SO = Path(__file__).with_name("libparallax_cuda.so")
 if _CUDA_SO.exists() and torch.cuda.is_available():
     try:
-        _CUDA_LIB = ctypes.CDLL(str(_CUDA_SO))
+        _cand_cu = ctypes.CDLL(str(_CUDA_SO))
+        if not _check_abi(_cand_cu):
+            raise OSError("Stale libparallax_cuda.so ABI (re-run `parallax build-native --cuda-arch auto`)")
+        _CUDA_LIB = _cand_cu
         _CUDA_LIB.parallax_cuda_upload_tables.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
         _CUDA_LIB.parallax_cuda_upload_tables.restype = ctypes.c_int
         _CUDA_LIB.parallax_cuda_fsw3_dual.argtypes = [

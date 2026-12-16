@@ -14,16 +14,44 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModel
+from transformers import AutoConfig, AutoModel, EsmConfig
 
 LN20 = math.log(20.0)
 
+_DEFAULT_ESM2_35M_CFG = {
+    "vocab_size": 33,
+    "hidden_size": 480,
+    "num_hidden_layers": 12,
+    "num_attention_heads": 20,
+    "intermediate_size": 1920,
+    "position_embedding_type": "rotary",
+    "pad_token_id": 1,
+    "mask_token_id": 32,
+    "token_dropout": True,
+    "layer_norm_eps": 1e-05,
+}
+
 
 class ParallaxESM3Di(nn.Module):
-    def __init__(self, repo_name: str, cache_dir: str | None = None):
+    def __init__(
+        self,
+        repo_name: str,
+        cache_dir: str | None = None,
+        esm_config_dict: dict | None = None,
+        from_pretrained_backbone: bool = False,
+    ):
         super().__init__()
         self.repo_name = repo_name
-        self.backbone = AutoModel.from_pretrained(repo_name, cache_dir=cache_dir, add_pooling_layer=False)
+        if from_pretrained_backbone:
+            self.backbone = AutoModel.from_pretrained(repo_name, cache_dir=cache_dir, add_pooling_layer=False)
+        else:
+            if esm_config_dict is not None:
+                bcfg = EsmConfig(**esm_config_dict)
+            elif "esm2_t12_35M" in repo_name:
+                bcfg = EsmConfig(**_DEFAULT_ESM2_35M_CFG)
+            else:
+                bcfg = AutoConfig.from_pretrained(repo_name, cache_dir=cache_dir)
+            self.backbone = AutoModel.from_config(bcfg, add_pooling_layer=False)
         d = self.backbone.config.hidden_size
         self.hidden_size = d
         self.head_3di = nn.Sequential(
@@ -59,7 +87,9 @@ class FastESM3DiRunner:
         self.mask_id = int(cfg["mask_id"])
 
         hf_cache = cache_dir or os.environ.get("PARALLAX_HF_CACHE")
-        self.model = ParallaxESM3Di(cfg["repo_name"], cache_dir=hf_cache)
+        esm_cfg_p = self.model_dir / "esm_config.json"
+        esm_cfg_d = json.loads(esm_cfg_p.read_text()) if esm_cfg_p.exists() else cfg.get("esm_config")
+        self.model = ParallaxESM3Di(cfg["repo_name"], cache_dir=hf_cache, esm_config_dict=esm_cfg_d, from_pretrained_backbone=False)
         sd = torch.load(self.model_dir / "esm3di.pt", map_location="cpu", weights_only=True)
         sd_clean = {k: v for k, v in sd.items() if not k.endswith("rotary_embeddings.inv_freq")}
         missing, unexpected = self.model.load_state_dict(sd_clean, strict=False)

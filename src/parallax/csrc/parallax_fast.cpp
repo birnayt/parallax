@@ -7,9 +7,13 @@
 #if defined(__AVX512BW__) || defined(__AVX2__)
 #include <immintrin.h>
 #endif
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 
 extern "C" {
+
+int32_t parallax_native_abi_version() { return 7; }
 
 // =============================================================================
 // 1. 32-WIDE AVX-512 INT16 (OR PORTABLE OPENMP) FUSED DUAL-CHANNEL 3-PHASE FSW DP
@@ -193,35 +197,33 @@ void fsw3_dual_int16_avx512(
                     int jm1 = j - 1;
                     for (int lane = 0; lane < 32; ++lane) {
                         int aa = qa_l[lane];
-                        if (aa < 20 && jm1 < lt[lane]) {
+                        if (aa < 22 && jm1 < lt[lane]) {
                             int64_t tj = reverse_target ? (ts[lane] + lt[lane] - 1 - jm1) : (ts[lane] + jm1);
                             int ta = t_aa_flat[tj];
-                            int32_t s_evo = 0;
-                            if (ta < 20) {
+                            if (aa == 20 || ta == 20) {
+                                se_arr[lane] = i_stop; if (compute_jnt) sj_arr[lane] = i_stop;
+                            } else if (aa >= 20 || ta >= 20) {
+                                se_arr[lane] = i_unk; if (compute_jnt) sj_arr[lane] = i_unk;
+                            } else {
                                 uint16_t rc = t_rvq_flat[tj];
                                 const int16_t* rr = rvq_row_l[lane];
-                                s_evo = (int32_t)b62_row_l[lane][ta]
+                                int32_t s_evo = (int32_t)b62_row_l[lane][ta]
                                     + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
                                     + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
+                                se_arr[lane] = (int16_t)s_evo;
+                                if (compute_jnt) {
+                                    int32_t aq = al_q8[lane];
+                                    if (aq > 0) {
+                                        int32_t bi = bi_q[lane];
+                                        if (has_tb) {
+                                            int32_t tb_q = ((int32_t)t_bias_flat[tj] * 41 + 32) >> 6;
+                                            bi = (bi + tb_q + 1) >> 1;
+                                        }
+                                        int32_t s3 = (int32_t)m3d_row_l[lane][t_3di_flat[tj]] - bi;
+                                        sj_arr[lane] = (int16_t)((om_q8[lane] * s_evo + aq * s3 + 128) >> 8);
+                                    } else { sj_arr[lane] = (int16_t)s_evo; }
+                                }
                             }
-                            se_arr[lane] = (int16_t)s_evo;
-                            if (compute_jnt) {
-                                int32_t aq = al_q8[lane];
-                                if (aq > 0) {
-                                    int32_t bi = bi_q[lane];
-                                    if (has_tb) {
-                                        // 0.02 * 32 = 0.64 -> (t_bias * 41 + 32) >> 6 in SC=32 units, avg with bi_q
-                                        int32_t tb_q = ((int32_t)t_bias_flat[tj] * 41 + 32) >> 6;
-                                        bi = (bi + tb_q + 1) >> 1;
-                                    }
-                                    int32_t s3 = (int32_t)m3d_row_l[lane][t_3di_flat[tj]] - bi;
-                                    sj_arr[lane] = (int16_t)((om_q8[lane] * s_evo + aq * s3 + 128) >> 8);
-                                } else { sj_arr[lane] = (int16_t)s_evo; }
-                            }
-                        } else if (aa == 20 && jm1 < lt[lane]) {
-                            se_arr[lane] = i_stop; if (compute_jnt) sj_arr[lane] = i_stop;
-                        } else if (aa == 21 && jm1 < lt[lane]) {
-                            se_arr[lane] = i_unk; if (compute_jnt) sj_arr[lane] = i_unk;
                         } else {
                             se_arr[lane] = NEG_INF; if (compute_jnt) sj_arr[lane] = NEG_INF;
                         }
@@ -420,34 +422,33 @@ void fsw3_dual_int16_avx512(
                     int jm1 = j - 1;
                     for (int lane = 0; lane < 16; ++lane) {
                         int aa = qa_l[lane];
-                        if (aa < 20 && jm1 < lt[lane]) {
+                        if (aa < 22 && jm1 < lt[lane]) {
                             int64_t tj = reverse_target ? (ts[lane] + lt[lane] - 1 - jm1) : (ts[lane] + jm1);
                             int ta = t_aa_flat[tj];
-                            int32_t s_evo = 0;
-                            if (ta < 20) {
+                            if (aa == 20 || ta == 20) {
+                                se_arr[lane] = i_stop; if (compute_jnt) sj_arr[lane] = i_stop;
+                            } else if (aa >= 20 || ta >= 20) {
+                                se_arr[lane] = i_unk; if (compute_jnt) sj_arr[lane] = i_unk;
+                            } else {
                                 uint16_t rc = t_rvq_flat[tj];
                                 const int16_t* rr = rvq_row_l[lane];
-                                s_evo = (int32_t)b62_row_l[lane][ta]
+                                int32_t s_evo = (int32_t)b62_row_l[lane][ta]
                                     + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
                                     + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
+                                se_arr[lane] = (int16_t)s_evo;
+                                if (compute_jnt) {
+                                    int32_t aq = al_q8[lane];
+                                    if (aq > 0) {
+                                        int32_t bi = bi_q[lane];
+                                        if (has_tb) {
+                                            int32_t tb_q = ((int32_t)t_bias_flat[tj] * 41 + 32) >> 6;
+                                            bi = (bi + tb_q + 1) >> 1;
+                                        }
+                                        int32_t s3 = (int32_t)m3d_row_l[lane][t_3di_flat[tj]] - bi;
+                                        sj_arr[lane] = (int16_t)((om_q8[lane] * s_evo + aq * s3 + 128) >> 8);
+                                    } else { sj_arr[lane] = (int16_t)s_evo; }
+                                }
                             }
-                            se_arr[lane] = (int16_t)s_evo;
-                            if (compute_jnt) {
-                                int32_t aq = al_q8[lane];
-                                if (aq > 0) {
-                                    int32_t bi = bi_q[lane];
-                                    if (has_tb) {
-                                        int32_t tb_q = ((int32_t)t_bias_flat[tj] * 41 + 32) >> 6;
-                                        bi = (bi + tb_q + 1) >> 1;
-                                    }
-                                    int32_t s3 = (int32_t)m3d_row_l[lane][t_3di_flat[tj]] - bi;
-                                    sj_arr[lane] = (int16_t)((om_q8[lane] * s_evo + aq * s3 + 128) >> 8);
-                                } else { sj_arr[lane] = (int16_t)s_evo; }
-                            }
-                        } else if (aa == 20 && jm1 < lt[lane]) {
-                            se_arr[lane] = i_stop; if (compute_jnt) sj_arr[lane] = i_stop;
-                        } else if (aa == 21 && jm1 < lt[lane]) {
-                            se_arr[lane] = i_unk; if (compute_jnt) sj_arr[lane] = i_unk;
                         } else {
                             se_arr[lane] = NEG_INF; if (compute_jnt) sj_arr[lane] = NEG_INF;
                         }
@@ -535,19 +536,18 @@ void fsw3_dual_int16_avx512(
                     int32_t jm1 = j - 1;
                     int64_t tj = reverse_target ? (ts + Lt - 1 - jm1) : (ts + jm1);
                     float se, sj;
-                    if (aa < 20) {
-                        int ta = t_aa_flat[tj]; se = 0.0f;
-                        if (ta < 20) {
-                            uint16_t rc = t_rvq_flat[tj];
-                            se = br[ta] + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
-                               + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
-                        }
+                    int ta = t_aa_flat[tj];
+                    if (aa == 20 || ta == 20) { se = stop_pen; sj = stop_pen; }
+                    else if (aa >= 20 || ta >= 20) { se = -0.25f; sj = -0.25f; }
+                    else {
+                        uint16_t rc = t_rvq_flat[tj];
+                        se = br[ta] + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
+                           + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
                         if (compute_jnt && al > 0.0f) {
                             float bi = has_tb ? (0.5f * (qbi + (float)t_bias_flat[tj] * 0.02f)) : qbi;
                             sj = om * se + al * (mr[t_3di_flat[tj]] - bi);
                         } else sj = se;
-                    } else if (aa == 20) { se = stop_pen; sj = stop_pen; }
-                    else { se = -0.25f; sj = -0.25f; }
+                    }
 
                     float pme = 0.0f;
                     if (i >= 3) pme = std::max(pme, He[im3 * rs + jm1]);
@@ -934,8 +934,10 @@ void fsw3_v2_traceback_batch_cpp(
                     for (int32_t j = 1; j <= Lt; ++j) {
                         int32_t jm1 = j - 1;
                         int ta = t_aa[jm1];
-                        float s_ij = 0.0f;
-                        if (ta < 20) {
+                        float s_ij;
+                        if (ta == 20) { s_ij = stop_pen; }
+                        else if (ta >= 20) { s_ij = -0.25f; }
+                        else {
                             uint16_t rc = t_rvq[jm1];
                             s_ij = br[ta] + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
                                  + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
@@ -970,17 +972,16 @@ void fsw3_v2_traceback_batch_cpp(
                     for (int32_t j = 1; j <= Lt; ++j) {
                         int32_t jm1 = j - 1;
                         float s_ij;
-                        if (aa < 20) {
-                            int ta = t_aa[jm1]; float s_evo = 0.0f;
-                            if (ta < 20) {
-                                uint16_t rc = t_rvq[jm1];
-                                s_evo = br[ta] + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
-                                      + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
-                            }
+                        int ta = t_aa[jm1];
+                        if (aa == 20 || ta == 20) s_ij = stop_pen;
+                        else if (aa >= 20 || ta >= 20) s_ij = -0.25f;
+                        else {
+                            uint16_t rc = t_rvq[jm1];
+                            float s_evo = br[ta] + rr[rc & 15] + rr[16 + ((rc >> 4) & 15)]
+                                        + rr[32 + ((rc >> 8) & 15)] + rr[48 + ((rc >> 12) & 15)];
                             float b_val = has_tb ? (0.5f * (qbi + (float)t_bi[jm1] * 0.02f)) : qbi;
                             s_ij = om * s_evo + al * (mr[t_3d[jm1]] - b_val);
-                        } else if (aa == 20) s_ij = stop_pen;
-                        else s_ij = -0.25f;
+                        }
 
                         float prev_m = 0.0f; uint8_t m_src = 1;
                         if (has_m3) { float v = H_m3[jm1]; if (v > prev_m) { prev_m = v; m_src = 1; } }
@@ -1122,23 +1123,26 @@ void solve_yu_altschul_batch_cpp(
             int32_t Lt = (int32_t)(te - ts);
             if (Lt <= 0) continue;
             if (t_pssm.size() < (size_t)Lt * 20) t_pssm.resize((size_t)Lt * 20);
+            int32_t nv = 0;
             for (int32_t j = 0; j < Lt; ++j) {
-                int ta = t_aa_flat[ts + j]; if (ta >= 20) ta = 0;
+                int ta = t_aa_flat[ts + j]; if (ta >= 20) continue;
                 uint16_t rc = t_rvq_flat[ts + j];
                 const float* br = b62 + ta * 20;
                 const float* c0 = rvq_cb + (rc & 15) * 20;
                 const float* c1 = rvq_cb + (16 + ((rc >> 4) & 15)) * 20;
                 const float* c2 = rvq_cb + (32 + ((rc >> 8) & 15)) * 20;
                 const float* c3 = rvq_cb + (48 + ((rc >> 12) & 15)) * 20;
-                float* dst = t_pssm.data() + (size_t)j * 20;
+                float* dst = t_pssm.data() + (size_t)nv * 20;
                 for (int a = 0; a < 20; ++a) dst[a] = br[a] + c0[a] + c1[a] + c2[a] + c3[a];
+                ++nv;
             }
-            double lb = _mgf_root_newton_cpp(bg, t_pssm.data(), Lt);
+            if (nv <= 0) continue;
+            double lb = _mgf_root_newton_cpp(bg, t_pssm.data(), nv);
             u_lam_bg[ui] = lb;
             if (lb > 1e-6) {
                 double* ae = u_avg_exp.data() + (size_t)ui * 20;
-                const double inv_Lt = 1.0 / (double)Lt;
-                for (int32_t j = 0; j < Lt; ++j) {
+                const double inv_Lt = 1.0 / (double)nv;
+                for (int32_t j = 0; j < nv; ++j) {
                     const float* row = t_pssm.data() + (size_t)j * 20;
                     for (int a = 0; a < 20; ++a) {
                         double v = lb * (double)row[a];
@@ -1189,18 +1193,21 @@ void solve_yu_altschul_batch_cpp(
             if (mgf_at_bg <= 1.0) { out[k] = lam0; continue; }
 
             if (t_pssm.size() < (size_t)Lt * 20) t_pssm.resize((size_t)Lt * 20);
+            int32_t nv = 0;
             for (int32_t j = 0; j < Lt; ++j) {
-                int ta = t_aa_flat[ts + j]; if (ta >= 20) ta = 0;
+                int ta = t_aa_flat[ts + j]; if (ta >= 20) continue;
                 uint16_t rc = t_rvq_flat[ts + j];
                 const float* br = b62 + ta * 20;
                 const float* c0 = rvq_cb + (rc & 15) * 20;
                 const float* c1 = rvq_cb + (16 + ((rc >> 4) & 15)) * 20;
                 const float* c2 = rvq_cb + (32 + ((rc >> 8) & 15)) * 20;
                 const float* c3 = rvq_cb + (48 + ((rc >> 12) & 15)) * 20;
-                float* dst = t_pssm.data() + (size_t)j * 20;
+                float* dst = t_pssm.data() + (size_t)nv * 20;
                 for (int a = 0; a < 20; ++a) dst[a] = br[a] + c0[a] + c1[a] + c2[a] + c3[a];
+                ++nv;
             }
-            double lam_qt = _mgf_root_newton_cpp(pi_q, t_pssm.data(), Lt);
+            if (nv <= 0) { out[k] = lam0; continue; }
+            double lam_qt = _mgf_root_newton_cpp(pi_q, t_pssm.data(), nv);
             double ratio = lam_qt / lam_bg;
             if (ratio < 0.05) ratio = 0.05;
             if (ratio > 1.0) ratio = 1.0;
@@ -1254,56 +1261,68 @@ void solve_joint_product_mgf_ya_cpp(
     const int32_t* pair_q_off, const int32_t* pair_q_len,
     const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
     const float* q_alpha_flat, const float* q_bias_flat,
-    const int64_t* t_offsets, const uint8_t* t_3di_flat, const uint8_t* t_bias_flat,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat, const uint8_t* t_bias_flat,
     const float* b62, const float* m3di, const double* aa_bg_f64, const double* bg3_f64,
     float* out
 ) {
     if (P <= 0) return;
     const bool has_tb = (t_bias_flat != nullptr);
-    constexpr int N_G = 59; // al in [0.00, 0.58] step 0.01 (covers all valid alpha continuously)
-    double lam_bg_lut[N_G], ma_bg_lut[N_G], exp3_lut[N_G][400];
+    constexpr int N_G = 59; // al in [0.00, 0.58] step 0.01
+    double lam_bg_lut[N_G], exp_a_lut[N_G][400], exp3_lut[N_G][400];
     for (int gi = 0; gi < N_G; ++gi) {
         double al_g = 0.01 * gi;
         double lb = _prod_mgf_root_cpp(aa_bg_f64, aa_bg_f64, b62, bg3_f64, bg3_f64, m3di, 0.0, al_g);
         lam_bg_lut[gi] = lb;
-        double ma = 0.0, om = 1.0 - al_g;
+        double om = 1.0 - al_g;
         for (int a = 0; a < 20; ++a) {
             for (int b = 0; b < 20; ++b) {
-                ma += aa_bg_f64[a] * aa_bg_f64[b] * std::exp(lb * om * (double)b62[a * 20 + b]);
-                exp3_lut[gi][a * 20 + b] = std::exp(lb * al_g * (double)m3di[a * 20 + b]);
+                double va = lb * om * (double)b62[a * 20 + b];
+                if (va > 25.0) va = 25.0;
+                exp_a_lut[gi][a * 20 + b] = std::exp(va);
+                double v3 = lb * al_g * (double)m3di[a * 20 + b];
+                if (v3 > 25.0) v3 = 25.0;
+                exp3_lut[gi][a * 20 + b] = std::exp(v3);
             }
         }
-        ma_bg_lut[gi] = ma;
     }
 
-    // Precompute unique-target (pt[20], tb_mean) ONCE per unique target (100% bit-exact, ~10x faster!)
+    // Precompute unique-target shrunk AA (u_pta) & 3Di (u_pt3) compositions and mean bias ONCE per target!
     std::vector<int32_t> uniq_t(pair_t_idx, pair_t_idx + P);
     std::sort(uniq_t.begin(), uniq_t.end());
     uniq_t.erase(std::unique(uniq_t.begin(), uniq_t.end()), uniq_t.end());
     int32_t Ut = (int32_t)uniq_t.size();
-    std::vector<double> u_pt((size_t)Ut * 20, 0.0);
+    std::vector<double> u_pta((size_t)Ut * 20, 0.0);
+    std::vector<double> u_pt3((size_t)Ut * 20, 0.0);
     std::vector<double> u_tbm(Ut, 0.0);
-    std::vector<int32_t> u_tlt(Ut, 0);
+    std::vector<double> u_tn(Ut, 0.0);
 
     #pragma omp parallel for schedule(static)
     for (int32_t ui = 0; ui < Ut; ++ui) {
         int32_t ti = uniq_t[ui];
         int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
-        int32_t Lt = (int32_t)(te - ts);
-        u_tlt[ui] = Lt;
-        if (Lt <= 0) continue;
-        double t_cnt[20] = {0.0}, tb_sum = 0.0;
+        double ta_cnt[20] = {0.0}, t3_cnt[20] = {0.0}, t_n = 0.0, tb_sum = 0.0;
         for (int64_t j = ts; j < te; ++j) {
-            t_cnt[t_3di_flat[j]] += 1.0;
-            if (has_tb) tb_sum += (double)t_bias_flat[j] * 0.02;
+            int tai = t_aa_flat[j];
+            if (tai < 20) {
+                ta_cnt[tai] += 1.0;
+                t3_cnt[t_3di_flat[j]] += 1.0;
+                t_n += 1.0;
+                if (has_tb) tb_sum += (double)t_bias_flat[j] * 0.02;
+            }
         }
-        double dLt = (double)Lt, sq_t = std::sqrt(dLt), bt = sq_t / (dLt + sq_t), ombt = 1.0 - bt;
-        double* dst = u_pt.data() + (size_t)ui * 20;
-        for (int a = 0; a < 20; ++a) dst[a] = ombt * (t_cnt[a] / dLt) + bt * bg3_f64[a];
-        u_tbm[ui] = has_tb ? (tb_sum / dLt) : 0.0;
+        u_tn[ui] = t_n;
+        if (t_n <= 0.0) continue;
+        double sq_t = std::sqrt(t_n), bt = sq_t / (t_n + sq_t), ombt = 1.0 - bt;
+        double* da = u_pta.data() + (size_t)ui * 20;
+        double* d3 = u_pt3.data() + (size_t)ui * 20;
+        for (int a = 0; a < 20; ++a) {
+            da[a] = ombt * (ta_cnt[a] / t_n) + bt * aa_bg_f64[a];
+            d3[a] = ombt * (t3_cnt[a] / t_n) + bt * bg3_f64[a];
+        }
+        u_tbm[ui] = has_tb ? (tb_sum / t_n) : 0.0;
     }
 
-    // Precompute unique-query-window (pq[20], al_mean, qb_mean) ONCE per unique (si, off, len)!
+    // Precompute unique-query-window shrunk AA (u_pqa) & 3Di (u_pq3), al_mean, qb_mean ONCE per window!
     struct QWinKey {
         int32_t si, off, len;
         bool operator<(const QWinKey& o) const {
@@ -1318,7 +1337,8 @@ void solve_joint_product_mgf_ya_cpp(
     std::sort(uniq_q.begin(), uniq_q.end());
     uniq_q.erase(std::unique(uniq_q.begin(), uniq_q.end()), uniq_q.end());
     int32_t Uq = (int32_t)uniq_q.size();
-    std::vector<double> u_pq((size_t)Uq * 20, 0.0);
+    std::vector<double> u_pqa((size_t)Uq * 20, 0.0);
+    std::vector<double> u_pq3((size_t)Uq * 20, 0.0);
     std::vector<double> u_alm(Uq, 0.0), u_qbm(Uq, 0.0), u_qn(Uq, 0.0);
 
     #pragma omp parallel for schedule(static)
@@ -1332,19 +1352,27 @@ void solve_joint_product_mgf_ya_cpp(
             for (int32_t pos = ph; pos < Lq; pos += 3) s_al += (double)q_alpha_flat[qs + pos];
             if (s_al > best_al) { best_al = s_al; best_ph = ph; }
         }
-        double q_cnt[20] = {0.0}, q_n = 0.0, al_sum = 0.0, qb_sum = 0.0;
+        double qa_cnt[20] = {0.0}, q3_cnt[20] = {0.0}, q_n = 0.0, al_sum = 0.0, qb_sum = 0.0;
         for (int32_t pos = best_ph; pos < Lq; pos += 3) {
             int64_t p = qs + pos;
-            if (q_aa_flat[p] < 20) {
-                q_cnt[q_3di_flat[p]] += 1.0; q_n += 1.0;
-                al_sum += (double)q_alpha_flat[p]; qb_sum += (double)q_bias_flat[p];
+            int qai = q_aa_flat[p];
+            if (qai < 20) {
+                qa_cnt[qai] += 1.0;
+                q3_cnt[q_3di_flat[p]] += 1.0;
+                q_n += 1.0;
+                al_sum += (double)q_alpha_flat[p];
+                qb_sum += (double)q_bias_flat[p];
             }
         }
         u_qn[ui] = q_n;
         if (q_n <= 0.0) continue;
         double sq_q = std::sqrt(q_n), bq = sq_q / (q_n + sq_q), ombq = 1.0 - bq;
-        double* dst = u_pq.data() + (size_t)ui * 20;
-        for (int a = 0; a < 20; ++a) dst[a] = ombq * (q_cnt[a] / q_n) + bq * bg3_f64[a];
+        double* da = u_pqa.data() + (size_t)ui * 20;
+        double* d3 = u_pq3.data() + (size_t)ui * 20;
+        for (int a = 0; a < 20; ++a) {
+            da[a] = ombq * (qa_cnt[a] / q_n) + bq * aa_bg_f64[a];
+            d3[a] = ombq * (q3_cnt[a] / q_n) + bq * bg3_f64[a];
+        }
         u_alm[ui] = al_sum / q_n;
         u_qbm[ui] = qb_sum / q_n;
     }
@@ -1355,32 +1383,40 @@ void solve_joint_product_mgf_ya_cpp(
         QWinKey qk{pair_q_idx[k], pair_q_off[k], pair_q_len[k]};
         int32_t uqi = (int32_t)(std::lower_bound(uniq_q.begin(), uniq_q.end(), qk) - uniq_q.begin());
         int32_t uti = (int32_t)(std::lower_bound(uniq_t.begin(), uniq_t.end(), pair_t_idx[k]) - uniq_t.begin());
-        if (u_qn[uqi] <= 0.0 || u_tlt[uti] <= 0) continue;
+        if (u_qn[uqi] <= 0.0 || u_tn[uti] <= 0.0) continue;
 
-        double al_mean = u_alm[uqi];
-        int gi = (int)std::llround(al_mean * 100.0);
+        double al_bar = std::min(0.58, std::max(0.0, u_alm[uqi]));
+        int gi = (int)std::llround(al_bar * 100.0);
         if (gi < 0) gi = 0;
         if (gi >= N_G) gi = N_G - 1;
+        double al_g = 0.01 * gi;
         double lam_bg = lam_bg_lut[gi];
         if (lam_bg <= 1e-6) continue;
 
+        // Exact DP compositional bias subtracted from m3di (no duplicate 0.5 scaling!)
         double b_mean = has_tb ? (0.5 * (u_qbm[uqi] + u_tbm[uti])) : u_qbm[uqi];
-        const double* pq = u_pq.data() + (size_t)uqi * 20;
-        const double* pt = u_pt.data() + (size_t)uti * 20;
+        const double* pqa = u_pqa.data() + (size_t)uqi * 20;
+        const double* pta = u_pta.data() + (size_t)uti * 20;
+        const double* pq3 = u_pq3.data() + (size_t)uqi * 20;
+        const double* pt3 = u_pt3.data() + (size_t)uti * 20;
+        const double* ea = exp_a_lut[gi];
         const double* e3 = exp3_lut[gi];
-        double m3 = 0.0;
+
+        double ma = 0.0, m3 = 0.0;
         for (int a = 0; a < 20; ++a) {
-            double pqa = pq[a];
-            if (pqa == 0.0) continue;
-            const double* er = e3 + a * 20;
-            for (int b = 0; b < 20; ++b) m3 += pqa * pt[b] * er[b];
+            double pqa_a = pqa[a], pq3_a = pq3[a];
+            const double* ear = ea + a * 20;
+            const double* e3r = e3 + a * 20;
+            for (int b = 0; b < 20; ++b) {
+                ma += pqa_a * pta[b] * ear[b];
+                m3 += pq3_a * pt3[b] * e3r[b];
+            }
         }
-        double al_g = 0.01 * gi;
-        double mgf_at_bg = ma_bg_lut[gi] * m3 * std::exp(-lam_bg * al_g * 0.5 * b_mean);
+        double mgf_at_bg = ma * m3 * std::exp(-lam_bg * al_g * b_mean);
         if (mgf_at_bg <= 1.0) continue;
 
-        double lam_qt = _prod_mgf_root_cpp(aa_bg_f64, aa_bg_f64, b62, pq, pt, m3di, 0.5 * b_mean, al_g);
-        double ratio = lam_qt / lam_bg;
+        double lam_qt = _prod_mgf_root_cpp(pqa, pta, b62, pq3, pt3, m3di, b_mean, al_g);
+        double ratio = lam_qt / std::max(0.05, lam_bg);
         if (ratio < 0.30) ratio = 0.30;
         if (ratio > 1.0) ratio = 1.0;
         out[k] = (float)ratio;

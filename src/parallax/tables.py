@@ -115,10 +115,13 @@ def dna_to_2strand_codons(dna_seq: str):
 
 
 def protein_to_aa_idx(seq: str) -> np.ndarray:
-    """Encode protein string to uint8 array (0..19 standard AA, 21 unknown)."""
+    """Encode protein string to uint8 array (0..19 standard AA, 20 stop '*', 21 unknown)."""
     out = np.full(len(seq), UNK_IDX, dtype=np.uint8)
     for i, ch in enumerate(seq.upper()):
-        idx = AA_TO_IDX.get(ch)
-        if idx is not None:
-            out[i] = idx
+        if ch == "*":
+            out[i] = STOP_IDX
+        else:
+            idx = AA_TO_IDX.get(ch)
+            if idx is not None:
+                out[i] = idx
     return out

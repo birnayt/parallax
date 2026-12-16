@@ -41,14 +41,16 @@ B2["parallax"] = _norm(B2["parallax"], B2["diamond_ultra_fs15"])
 NAVY, GOLD, GOLDINK = "#2E3B8E", "#E6A020", "#9A6200"
 C = {"parallax": NAVY, "parallax_8m": "#7C87C8", "diamond_ultra_fs15": GOLD, "diamond_ultra_sensitive": "#5F5F5F",
      "diamond_sensitive": "#ABABAB", "diamond_very_sensitive": "#8A8A8A", "diamond_fast": "#C9C9C9",
-     "mmseqs_s7.5": "#2A9D8F", "mmseqs_s4.0": "#8CCBC3", "ncbi_blastx": "#7B5EA7"}
+     "mmseqs_s7.5": "#2A9D8F", "mmseqs_s4.0": "#8CCBC3", "ncbi_blastx": "#7B5EA7", "foldseek": "#B8457A"}
+HATCHED = {"foldseek"}          # protein-only structural search: drawn as an open hatched bar, never as a peer of the DNA-capable tools
 INK = dict(C); INK.update({"diamond_ultra_fs15": GOLDINK, "diamond_sensitive": "#6E6E6E", "diamond_fast": "#6E6E6E",
                            "diamond_very_sensitive": "#6E6E6E", "mmseqs_s7.5": "#1F776D", "mmseqs_s4.0": "#1F776D",
                            "parallax_8m": "#5661A8"})
 NAME = {"parallax": "PARALLAX", "parallax_8m": "PARALLAX-8M", "diamond_fast": "DIAMOND fast",
         "diamond_sensitive": "DIAMOND sensitive", "diamond_very_sensitive": "DIAMOND very-sensitive",
         "diamond_ultra_sensitive": "DIAMOND ultra-sensitive", "diamond_ultra_fs15": "DIAMOND ultra-sensitive, frameshift mode (-F 15)",
-        "mmseqs_s4.0": "MMseqs2 (-s 4.0)", "mmseqs_s7.5": "MMseqs2 (-s 7.5)", "ncbi_blastx": "NCBI blastx"}
+        "mmseqs_s4.0": "MMseqs2 (-s 4.0)", "mmseqs_s7.5": "MMseqs2 (-s 7.5)", "ncbi_blastx": "NCBI blastx",
+        "foldseek": "Foldseek-ProstT5 (panel C)"}
 SHORT = dict(NAME); SHORT.update({"diamond_ultra_fs15": "DIAMOND ultra -F 15", "diamond_ultra_sensitive": "DIAMOND ultra",
                                   "mmseqs_s7.5": "MMseqs2 -s 7.5", "mmseqs_s4.0": "MMseqs2 -s 4.0"})
 MAIN = ["diamond_sensitive", "diamond_ultra_sensitive", "diamond_ultra_fs15", "mmseqs_s7.5", "ncbi_blastx", "parallax"]
@@ -82,7 +84,10 @@ def legend_row(fig, keys, y, x0=0.065, names=NAME, size=7.0, gap=0.012):
     """One shared colour key, drawn as coloured squares + names on a single line."""
     r = fig.canvas.get_renderer(); x = x0
     for k in keys:
-        fig.patches.append(Rectangle((x, y - 0.004), 0.011, 0.0085, transform=fig.transFigure, fc=C[k], ec="none"))
+        if k in HATCHED:
+            fig.patches.append(Rectangle((x, y - 0.004), 0.011, 0.0085, transform=fig.transFigure, fc="white", ec=C[k], lw=0.7, hatch="//////"))
+        else:
+            fig.patches.append(Rectangle((x, y - 0.004), 0.011, 0.0085, transform=fig.transFigure, fc=C[k], ec="none"))
         t = fig.text(x + 0.015, y, names[k], fontsize=size, color="#222222", va="center", ha="left",
                      fontweight="bold" if k == "parallax" else "normal")
         x = fig.transFigure.inverted().transform_bbox(t.get_window_extent(r)).x1 + gap
@@ -115,8 +120,8 @@ def fig1():
     fig.text(0.012, 0.988, "PARALLAX finds remote homologs that amino-acid-only search misses, from DNA and from protein queries",
              fontsize=9.6, color="#111111", va="top", ha="left")
     fig.canvas.draw()
-    legend_row(fig, MAIN, 0.961, x0=0.012, names=SHORT)
-    gs = fig.add_gridspec(4, 1, height_ratios=[1, 1, 1, 1.45], hspace=0.46, left=0.092, right=0.985, top=0.915, bottom=0.045)
+    legend_row(fig, MAIN + ["foldseek"], 0.961, x0=0.012, names=SHORT, size=6.8, gap=0.009)
+    gs = fig.add_gridspec(4, 1, height_ratios=[1, 1, 1.02, 1.42], hspace=0.56, left=0.092, right=0.985, top=0.915, bottom=0.045)
     levels = [("sens1fp_family", "Family", 0.84), ("sens1fp_superfamily", "Superfamily", 0.54),
               ("sens1fp_twilight", "Twilight zone", 0.32), ("sens1fp_fold", "Fold", 0.0165)]
     dev = {k: INC[k]["scope40_full"] for k in MAIN[:-1]}; dev["parallax"] = PX["scope40_full"]
@@ -144,41 +149,57 @@ def fig1():
                 ax.set_ylabel("Sensitivity up to the\nfirst false positive")
                 ptitle(ax, letter, title, dx=-34)
             print(f"fig1{letter} {lab}: PARALLAX {p:.4f} best other {best_k} {best:.4f} ratio {ratio:.2f} diff {p-best:+.3f}")
-    # ---- C: protein queries (blastp mode) on the same blind set
-    bpk = [("diamond_blastp_ultra", "diamond_ultra_sensitive"), ("mmseqs_blastp_s7.5", "mmseqs_s7.5"), ("parallax_blastp", "parallax")]
-    sub = gs[2].subgridspec(1, 5, wspace=0.42)
-    for j, (m, lab, ymax) in enumerate(levels):
+    # ---- C: protein queries (blastp mode) on the same blind set; Foldseek-ProstT5 is a protein-only structural baseline
+    bpk = [("diamond_blastp_ultra", "diamond_ultra_sensitive"), ("mmseqs_blastp_s7.5", "mmseqs_s7.5"), ("parallax_blastp", "parallax"),
+           ("foldseek_prostt5_blastp", "foldseek")]
+    FS = BP["foldseek_prostt5_blastp"]; PB = BP["parallax_blastp"]
+    def cbar(ax, i, v, c):
+        if c in HATCHED: ax.bar(i, v, width=0.78, fc="white", ec=C[c], lw=0.7, hatch="//////")
+        else: ax.bar(i, v, width=0.78, color=C[c], ec="none")
+    sub = gs[2].subgridspec(1, 5, wspace=0.52)
+    for j, (m, lab, _) in enumerate(levels):
         ax = fig.add_subplot(sub[j])
-        vals = [BP[a][m] for a, _ in bpk]
-        ax.bar(range(3), vals, width=0.78, color=[C[c] for _, c in bpk], ec="none")
-        ymax = ymax * (1.5 if m == "sens1fp_fold" else 1.27)                       # headroom so the ratio note clears the three wide bars
-        ax.set_ylim(0, ymax); ax.set_xlim(-0.9, 2.9); ax.set_xticks([])
+        vals = [BP[a_][m] for a_, _ in bpk]
+        for i, (v, (_, c)) in enumerate(zip(vals, bpk)): cbar(ax, i, v, c)
+        ymax = max(vals) * 1.62                                                    # headroom so the note clears the bars
+        ax.set_ylim(0, ymax); ax.set_xlim(-0.75, 3.6); ax.set_xticks([])
         ax.yaxis.set_major_locator(matplotlib.ticker.MaxNLocator(4))
         p = vals[2]; bi = int(np.argmax(vals[:2])); best = vals[bi]
-        ax.text(2, p + ymax * 0.015, fmt(p), ha="center", va="bottom", fontsize=6.8, color=NAVY, fontweight="bold")
-        ax.text(bi, best + ymax * 0.015, fmt(best), ha="center", va="bottom", fontsize=6.5, color=INK[bpk[bi][1]])
+        ax.text(2, p + ymax * 0.015, fmt(p), ha="center", va="bottom", fontsize=6.8, color=NAVY, fontweight="bold", path_effects=HALO, zorder=5)
+        ax.text(bi + 0.42 if m == "sens1fp_fold" else bi, best + ymax * 0.015, fmt(best), ha="right" if m == "sens1fp_fold" else "center", va="bottom", fontsize=6.5, color=INK[bpk[bi][1]])
+        ax.text(3, vals[3] + ymax * 0.015, fmt(vals[3]), ha="center", va="bottom", fontsize=6.5, color=C["foldseek"])
         ratio = p / best; gain = f"{ratio:.1f}\u00d7" if ratio < 10 else f"{ratio:.0f}\u00d7"
-        ax.text(0.02, 0.97, lab, transform=ax.transAxes, fontsize=7.8, va="top", ha="left", color="#222222")
-        ax.text(0.02, 0.875, f"{gain} best other", transform=ax.transAxes, fontsize=6.8, va="top", ha="left", color=NAVY)
+        ax.text(0.03, 0.97, lab, transform=ax.transAxes, fontsize=7.8, va="top", ha="left", color="#222222")
+        ax.text(0.03, 0.865, f"{gain} best\namino-acid tool", transform=ax.transAxes, fontsize=6.8, va="top", ha="left", color=NAVY, linespacing=1.2)
         if j == 0:
             ax.set_ylabel("Sensitivity up to the\nfirst false positive")
-            bo = lambda mm: BP["parallax_blastp"][mm] / max(BP[a][mm] for a, _ in bpk[:2])
-            ptitle(ax, "C", f"Protein queries (blastp mode), same blind set, {BP['parallax_blastp']['n_queries']:,} queries: "
-                            f"{bo('sens1fp_superfamily'):.1f}\u00d7 the best other tool at superfamily level, {bo('sens1fp_fold'):.0f}\u00d7 at fold level", dx=-34)
-        print(f"fig1C {lab}: PARALLAX blastp {p:.4f} best other {bpk[bi][0]} {best:.4f} ratio {ratio:.2f}; vs diamond {p / vals[0]:.2f}")
+            bo = lambda mm: PB[mm] / max(BP[a_][mm] for a_, _ in bpk[:2])
+            ptitle(ax, "C", f"Protein queries (blastp mode), same blind set: {bo('sens1fp_superfamily'):.1f}\u00d7 the best amino-acid tool at superfamily level, "
+                            f"{bo('sens1fp_fold'):.0f}\u00d7 at fold level", dx=-34, up=28)
+            ax.annotate(f"Foldseek-ProstT5 (hatched; protein-only structural search, 1.2-billion-parameter encoder) scores higher on protein queries, in {FS['t_total_s']:.0f} s including CPU encoding.\n"
+                        f"Queries with a shuffled-decoy hit at E \u2264 0.001 / 10\u207b\u2075: PARALLAX {PB['decoy_queries_1e3']} / {PB['decoy_queries_1e5']};  "
+                        f"Foldseek-ProstT5 {FS['decoy_queries_1e3']} / {FS['decoy_queries_1e5']};  DIAMOND ultra {BP['diamond_blastp_ultra']['decoy_queries_1e3']} / {BP['diamond_blastp_ultra']['decoy_queries_1e5']};  "
+                        f"MMseqs2 -s 7.5 {BP['mmseqs_blastp_s7.5']['decoy_queries_1e3']} / {BP['mmseqs_blastp_s7.5']['decoy_queries_1e5']} (of {FS['n_queries']:,} queries).", linespacing=1.3,
+                        xy=(0, 1), xycoords="axes fraction", xytext=(-21, 7), textcoords="offset points", fontsize=6.6, color=GREYTXT, ha="left", va="bottom", annotation_clip=False)
+        print(f"fig1C {lab}: PARALLAX blastp {p:.4f} best amino-acid {bpk[bi][0]} {best:.4f} ratio {ratio:.2f}; foldseek {vals[3]:.4f}")
     ax = fig.add_subplot(sub[4])
-    ts = [BP[a]["t_total_s"] for a, _ in bpk]; nqb = BP["parallax_blastp"]["n_queries"]
-    ax.bar(range(3), ts, width=0.78, color=[C[c] for _, c in bpk], ec="none")
+    ts = [BP[a_]["t_total_s"] for a_, _ in bpk]; nqb = PB["n_queries"]
     for i, (t_, (_, c)) in enumerate(zip(ts, bpk)):
-        ax.text(i, t_ + 0.07, f"{t_:.2f}", ha="center", va="bottom", fontsize=6.8 if i == 2 else 6.5, color=INK[c], fontweight="bold" if i == 2 else "normal")
-    ymax_t = max(7.6, max(ts) * 1.48); ax.set_ylim(0, ymax_t); ax.set_xlim(-0.9, 2.9); ax.set_xticks([]); ax.set_yticks([0, 3, 6, 9] if ymax_t > 8.5 else [0, 2, 4, 6])
-    ax.set_ylabel("Wall time (s), lower is better")
-    ax.text(0.02, 0.97, "Time", transform=ax.transAxes, fontsize=7.8, va="top", ha="left", color="#222222")
-    qps = nqb / round(ts[2], 2)                                                    # from the time as printed on the bar
-    tnote = (f"{ts[0] / ts[2]:.1f}\u00d7 faster than\nDIAMOND ({qps:.0f} q/s)" if ts[2] < ts[0]
-             else f"{ts[2] / ts[0]:.2f}\u00d7 DIAMOND's\ntime ({qps:.0f} q/s)")
-    ax.text(0.02, 0.875, tnote, transform=ax.transAxes, fontsize=6.8, va="top", ha="left", color=NAVY, linespacing=1.25)
-    print(f"fig1C time: parallax {ts[2]} s ({nqb / ts[2]:.1f} q/s) diamond {ts[0]} mmseqs {ts[1]} speedup vs diamond {ts[0] / ts[2]:.2f}")
+        ax.plot([i, i], [0.6, t_], color="#DDDDDD", lw=0.8, zorder=1)
+        ax.scatter([i], [t_], s=34, color=C[c], ec="white", lw=0.5, zorder=3, marker="D" if c == "parallax" else "o")
+
+    ax.scatter([3], [FS["t_search_only_s"]], s=30, fc="white", ec=C["foldseek"], lw=1.1, zorder=3)
+    ax.text(3.45, FS["t_search_only_s"], f"{FS['t_search_only_s']:.2f}\nsearch\nonly", ha="left", va="center", fontsize=6.2, color=C["foldseek"], linespacing=1.1)
+    ax.set_yscale("log"); ax.set_ylim(0.6, 60000); ax.set_xlim(-0.75, 5.3)
+    ax.set_xticks(range(4)); ax.set_xticklabels([f"{t_:.2f}" if t_ < 100 else f"{t_:.0f}" for t_ in ts], fontsize=6.3, rotation=90); ax.tick_params(axis="x", length=0, pad=2)
+    for tl, (_, c) in zip(ax.get_xticklabels(), bpk):
+        tl.set_color(INK[c]); tl.set_fontweight("bold" if c == "parallax" else "normal")
+    ax.set_yticks([1, 10, 100, 1000]); ax.set_yticklabels(["1", "10", "100", "1,000"]); ax.minorticks_off()
+    ax.set_ylabel("Wall time (s, log scale)", labelpad=1)
+    ax.text(0.03, 0.97, "Time", transform=ax.transAxes, fontsize=7.8, va="top", ha="left", color="#222222")
+    qps = nqb / round(ts[2], 2)                                                    # from the time as printed on the mark
+    ax.text(0.03, 0.865, f"PARALLAX: {qps:.0f}\nqueries/s end to end", transform=ax.transAxes, fontsize=6.8, va="top", ha="left", color=NAVY, linespacing=1.2)
+    print(f"fig1C time: parallax {ts[2]} s ({nqb / ts[2]:.1f} q/s) diamond {ts[0]} mmseqs {ts[1]} foldseek {ts[3]} (search only {FS['t_search_only_s']})")
     sub = gs[3].subgridspec(1, 2, width_ratios=[1.12, 1], wspace=0.62)
     # ---- D: sensitivity vs throughput
     ax = fig.add_subplot(sub[0])
@@ -205,23 +226,23 @@ def fig1():
     for k, (dx, dy, ha, t) in lab.items():
         ax.annotate(t, pts[k], xytext=(dx, dy), textcoords="offset points", ha=ha, va="center", fontsize=6.6,
                     color=INK[k], fontweight="bold" if k == "parallax" else "normal", path_effects=HALO, zorder=5)
-    ax.set_xscale("log"); ax.set_xlim(20, 4600); ax.set_ylim(0, 0.48)
+    ax.set_xscale("log"); ax.set_xlim(20, 4600); ax.set_ylim(0, 0.54)
     ax.set_xticks([30, 100, 300, 1000, 3000]); ax.set_xticklabels(["30", "100", "300", "1,000", "3,000"]); ax.minorticks_off()
     ax.set_xlabel("Queries per second (log scale) \u2192 faster"); ax.set_ylabel("Superfamily sensitivity")
     ax.text(0.985, 0.985, "DNA queries, development set\nPARALLAX: one GPU + 32 cores, one setting\nOthers: 32 cores, one point per sensitivity tier",
             transform=ax.transAxes, ha="right", va="top", fontsize=6.4, color=GREYTXT, linespacing=1.35)
     ptitle(ax, "D", "Above the amino-acid ceiling, but slower", dx=-34)
     for k in pts: print(f"fig1D {k}: {pts[k][0]:.1f} q/s, SF {pts[k][1]:.4f}")
-    # ---- E: ablation strip (top three rows are current-version runs; variant rows below are the v0.1.0 ablation runs kept in the scorecard)
-    rows = [("Sequence-profile channel only", ABL["ablation_evo_only"], "#A9B0DC"),
+    # ---- E: ablation strip. The five rows above the gap are all runs of the current version; only the smaller-encoder row is a v0.1.0 run.
+    rows = [("Sequence-profile only", ABL["ablation_evo_only"], "#A9B0DC"),
             ("+ structure-alphabet channel", ABL["ablation_sparse_csr_no_pooled_gemm"], "#6C78C0"),
             (f"+ pooled fold prefilter = PARALLAX {VER}", PX["scope40_full"], NAVY),
+            ("without reverse-target null", ABL["ablation_no_layer3_rev"], "#7C87C8"),
+            ("without composition correction", ABL["ablation_no_layer2_comp"], "#7C87C8"),
             None,
-            ("PARALLAX-8M (smaller encoder)", ABL["ablation_esm8m_scope40"], "#7C87C8"),
-            ("without reverse-target null", ABL["ablation_without_rev_target_null"], "#7C87C8"),
-            ("without composition correction", ABL["ablation_without_composition_correction"], "#7C87C8")]
+            ("PARALLAX-8M (smaller encoder,\nv0.1.0 run)", ABL["ablation_esm8m_scope40"], "#C3C8E6")]
     best_inc = {m: max(INC[k]["scope40_full"][m] for k in INC) for m in ["sens1fp_family", "sens1fp_superfamily"]}
-    sd = sub[1].subgridspec(1, 2, wspace=0.12)
+    sd = sub[1].subgridspec(1, 3, width_ratios=[1, 1, 0.42], wspace=0.12)
     for j, (m, lab_, xmax) in enumerate([("sens1fp_family", "Family", 0.75), ("sens1fp_superfamily", "Superfamily", 0.5)]):
         ax = fig.add_subplot(sd[j])
         ys = []
@@ -231,18 +252,23 @@ def fig1():
             ax.barh(y, r[1][m], height=0.66, color=r[2], ec="none")
             ax.text(r[1][m] + xmax * 0.02, y, f"{r[1][m]:.3f}", va="center", ha="left", fontsize=6.6,
                     color=NAVY if r[2] == NAVY else "#333333", fontweight="bold" if r[2] == NAVY else "normal", path_effects=HALO, zorder=5)
-            print(f"fig1E {r[0]} {lab_}: {r[1][m]:.4f}")
+            print(f"fig1E {r[0]!r} {lab_}: {r[1][m]:.4f} decoys@1e-3 {r[1].get('decoy_queries_1e3')}")
         ax.axvline(best_inc[m], color=GOLDINK, lw=0.8, ls=(0, (3, 2)), zorder=3)
-        ax.set_xlim(0, xmax * 1.18); ax.set_ylim(-0.6, len(rows) - 0.4)
-        ax.set_xticks([0, 0.25, 0.5] if xmax > 0.5 else [0, 0.2, 0.4]); ax.set_xlabel(f"{lab_} sensitivity")
+        ax.set_xlim(0, xmax * 1.24); ax.set_ylim(-0.6, len(rows) - 0.4)
+        ax.set_xticks([0, 0.25, 0.5] if xmax > 0.5 else [0, 0.2, 0.4]); ax.set_xlabel(f"{lab_}\nsensitivity")
         ax.set_yticks([y for y, _ in ys]); ax.set_yticklabels([t for _, t in ys] if j == 0 else []); ax.tick_params(axis="y", length=0)
         ax.spines["left"].set_visible(j == 0)
         if j == 1:
-            ax.text(best_inc[m], 3.0, " best other tool", color=GOLDINK, fontsize=6.4, va="center", ha="left", path_effects=HALO)
+            ax.text(best_inc[m], 1.0, " best other tool", color=GOLDINK, fontsize=6.4, va="center", ha="left", path_effects=HALO)
         if j == 0:
-            ax.text(-0.02, 3.0, "Variants of the full method (v0.1.0 runs)", transform=matplotlib.transforms.blended_transform_factory(ax.transAxes, ax.transData),
-                    ha="right", va="center", fontsize=6.6, color=GREYTXT, style="italic")
-            ptitle(ax, "E", "The structure channel supplies most of the gain", dx=-140)
+            ptitle(ax, "E", "The structure channel gives the gain; the null cuts decoy hits", dx=-146)
+    ax = fig.add_subplot(sd[2]); ax.axis("off"); ax.set_ylim(-0.6, len(rows) - 0.4); ax.set_xlim(0, 1)
+    ax.text(0.5, -0.75, "Queries with\na decoy hit,\nE \u2264 0.001", ha="center", va="top", fontsize=6.6, color="#222222", linespacing=1.2, clip_on=False)
+    for i, r in enumerate(rows):
+        if r is None: continue
+        d_ = r[1].get("decoy_queries_1e3")
+        ax.text(0.5, len(rows) - 1 - i, "not run" if d_ is None else str(d_), ha="center", va="center", fontsize=6.6 if d_ is not None else 6.2,
+                color=NAVY if r[2] == NAVY else (GREYTXT if d_ is None else "#333333"), fontweight="bold" if r[2] == NAVY else "normal")
     save(fig, "fig1_remote_homology_pareto")
 
 # ---------------------------------------------------------------- Figure 2
@@ -400,7 +426,13 @@ def fig3():
         ax.set_yticks(range(len(ROWS))); ax.set_yticklabels([SHORT[k] for k in ROWS[::-1]] if j == 0 else []); ax.tick_params(axis="y", length=0)
         if j == 0:
             ax.get_yticklabels()[-1].set_fontweight("bold"); ax.get_yticklabels()[-1].set_color(NAVY)
-            ptitle(ax, "A", ("Divergent viral fossils in host DNA: highest area under precision-recall on the held-out chromosome, no false hit" if B2["parallax"]["auprc"] >= max(B2[q]["auprc"] for q in ROWS[1:]) and B2["parallax"]["fp_per_mb_at_1e5"] == 0 else "Divergent viral fossils in host DNA, development and held-out chromosome"), dx=-108, up=46)
+            b2p = B2["parallax"]; top = b2p["auprc"] >= max(B2[q]["auprc"] for q in ROWS[1:])
+            fpo = max(max(devE[q]["fp_per_mb_at_1e5"], B2[q]["fp_per_mb_at_1e5"]) for q in ROWS[1:])
+            tA3 = "Viral fossils in host DNA: " + ("best precision-recall area on the held-out chromosome" if top else "development and held-out chromosome")
+            if b2p["fp_per_mb_at_1e5"] == 0 and PX["eve_pure"]["fp_per_mb_at_1e5"] == 0: tA3 += ", no false hit"
+            else: tA3 += f", at {b2p['fp_per_mb_at_1e5']:.2f} false hits per Mb" + (" (other tools: none)" if fpo == 0 else "")
+            print("fig3A title:", tA3)
+            ptitle(ax, "A", tA3, dx=-108, up=46)
     ax = fig.add_subplot(gA[3]); ax.axis("off"); ax.set_ylim(-0.6, len(ROWS) - 0.4); ax.set_xlim(0, 1)
     ax.axhspan(len(ROWS) - 1.5, len(ROWS) - 0.5, color="#EEF0FA", zorder=0)
     ax.text(1.0, 1.02, "False hits per Mb\ndevelop. / blind", transform=ax.transAxes, ha="right", va="bottom", fontsize=6.4, color=GREYTXT, linespacing=1.3)
@@ -486,7 +518,7 @@ def fig3():
     gD = fig.add_gridspec(1, 2, left=0.085, right=0.985, top=0.195, bottom=0.040, wspace=0.26)
     sym = ABL["ablation_symmetric_folds"]
     groups = [(f"{sym['n_sym_queries']} queries from symmetric folds (propellers, barrels, solenoids); v0.1.0 runs", sym["with_layer3"], sym["without_layer3"]),
-              (f"All {PX['scope40_full']['n_queries']:,} development queries", PX["scope40_full"], ABL["ablation_without_rev_target_null"])]
+              (f"All {PX['scope40_full']['n_queries']:,} development queries; {VER} runs", PX["scope40_full"], ABL["ablation_no_layer3_rev"])]
     mets = [("sens1fp_family", "Family"), ("sens1fp_superfamily", "Superfamily"), ("sens1fp_twilight", "Twilight zone"), ("sens1fp_fold", "Fold")]
     for j, (title, w, wo) in enumerate(groups):
         ax = fig.add_subplot(gD[j])
@@ -502,8 +534,8 @@ def fig3():
             ax.set_ylabel("Sensitivity up to the\nfirst false positive")
             ptitle(ax, "D", "The reversed-target check does not cost sensitivity on internally repetitive folds", dx=-36, up=20)
         else:
-            ax.text(0.99, 0.97, f"with reversed-target check ({VER})", transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color=NAVY)
-            ax.text(0.99, 0.88, "without (v0.1.0 run)", transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color="#5661A8")
+            ax.text(0.99, 0.97, "with reversed-target check", transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color=NAVY)
+            ax.text(0.99, 0.88, "without", transform=ax.transAxes, ha="right", va="top", fontsize=6.8, color="#5661A8")
     save(fig, "fig3_eve_and_calibration")
 
 # ---------------------------------------------------------------- Figure 4
@@ -629,8 +661,9 @@ def fig4():
     print("fig4A stage sum", tot, "wall", st["wall_s"])
     # ---- B: Swiss-Prot throughput
     axb = fig.add_axes([0.205, 0.135, 0.26, 0.30])
-    sp = {k: v["sprot_576k_scale"] for k, v in INC.items()}
-    rows = sorted(INC, key=lambda k: -sp[k]["q_per_s"]); pq = st["n_queries"] / st["wall_s"]
+    I571 = S["scale_swissprot_571k"]["incumbents_571k"]; sp = I571["tools"]      # same 570,865-protein database and host as the PARALLAX run
+    assert I571["n_targets"] == st["n_targets"]
+    rows = sorted(sp, key=lambda k: -sp[k]["q_per_s"]); pq = st["n_queries"] / st["wall_s"]
     rows = [k for k in rows if sp[k]["q_per_s"] > pq] + ["parallax"] + [k for k in rows if sp[k]["q_per_s"] <= pq]
     for i, k in enumerate(rows):
         y = len(rows) - 1 - i; v = pq if k == "parallax" else sp[k]["q_per_s"]
@@ -641,21 +674,22 @@ def fig4():
         axb.text(v * 1.28, y, f"{v:,.0f}" if v >= 100 else f"{v:.1f}", fontsize=6.6, va="center", ha="left",
                  color=NAVY if k == "parallax" else "#333333", fontweight="bold" if k == "parallax" else "normal")
         print(f"fig4B {k}: {v} q/s")
-    axb.set_xscale("log"); axb.set_xlim(8, 14000); axb.set_ylim(-0.6, len(rows) - 0.4)
+    axb.set_xscale("log"); axb.set_xlim(8, 40000); axb.set_ylim(-0.6, len(rows) - 0.4)
     axb.set_xticks([10, 100, 1000, 10000]); axb.set_xticklabels(["10", "100", "1,000", "10,000"]); axb.minorticks_off()
     axb.set_yticks(range(len(rows))); axb.set_yticklabels([SHORT[k] for k in rows[::-1]]); axb.tick_params(axis="y", length=0)
     axb.get_yticklabels()[len(rows) - 1 - rows.index("parallax")].set_fontweight("bold"); axb.get_yticklabels()[len(rows) - 1 - rows.index("parallax")].set_color(NAVY)
     axb.set_xlabel("Queries per second against Swiss-Prot (log scale)")
     nb = sp["ncbi_blastx"]
-    axb.text(-0.72, -0.2, f"Open circle: timed on {nb['n_queries_timed']} queries; all others on {st['n_queries']:,}.\n"
+    axb.text(-0.72, -0.2, f"All tools: the same {st['n_targets']:,}-protein Swiss-Prot database, same host. Open circle: timed on {nb['n_queries']} queries; all others on {st['n_queries']:,}.\n"
              f"Index: PARALLAX {st['index_mb'] / 1000:.2f} GB ({st['total_aa'] / 1e6:.1f} M residues, built in {st['build_s']:.0f} s, including dense embeddings of every target);\n"
-             f"DIAMOND database {DEV['incumbents']['index_times']['sprot_full']['diamond_db_mb'] / 1000:.2f} GB, built in {DEV['incumbents']['index_times']['sprot_full']['diamond_makedb_s']:.0f} s.\n"
+             f"DIAMOND database {sp['diamond_ultra_fs15']['index_mb'] / 1000:.2f} GB, built in {sp['diamond_ultra_fs15']['build_s']:.1f} s.\n"
              f"Without a GPU (32 cores): encoding {S['cpu_benchmark']['sharded_32core_aa_per_s']:,.0f} residues/s; alignment {S['cpu_benchmark']['avx2_16wide_gcups']:.2f} billion cell updates/s (AVX2).",
              transform=axb.transAxes, fontsize=6.4, color=GREYTXT, va="top", ha="left", linespacing=1.35)
     fsq = sp["diamond_ultra_fs15"]["q_per_s"]
     rB = pq / fsq
     slowest_dia = min(sp[k]["q_per_s"] for k in sp if k.startswith("diamond"))
-    tB = ("Swiss-Prot: faster than NCBI blastx, slower than DIAMOND" if nb["q_per_s"] < pq < slowest_dia else
+    slowest_mm = min(sp[k]["q_per_s"] for k in sp if k.startswith("mmseqs"))
+    tB = (f"Swiss-Prot: {pq / nb['q_per_s']:.1f}\u00d7 faster than NCBI blastx,\nslower than DIAMOND" + (" and MMseqs2" if pq < slowest_mm else "") if nb["q_per_s"] < pq < slowest_dia else
           f"Swiss-Prot: faster than DIAMOND's frameshift\nmode, {pq / nb['q_per_s']:.1f}\u00d7 faster than NCBI blastx" if rB > 1.05 else "Swiss-Prot scale: slower than every other tool" if pq < nb["q_per_s"] else
           f"Swiss-Prot: level with DIAMOND's frameshift\nmode, {pq / nb['q_per_s']:.1f}\u00d7 faster than NCBI blastx")
     ptitle(axb, "B", tB, dx=-110, up=27)

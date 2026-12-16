@@ -1,4 +1,4 @@
-"""PARALLAX v0.6 Continuous 3-Layer Significance & E-Value Engine.
+"""PARALLAX v0.7 Continuous 3-Layer Significance & E-Value Engine.
   Layer 1: Altschul-Gish finite-length edge-corrected area + continuous Bartlett repeat-excess tau_LR(Q)
   Layer 2: Ungated Dirichlet-shrunk pairwise Yu-Altschul & continuous Product-MGF compositional adjustment
   Layer 3: Uniform 2-strand per-hit Q vs rev(T) local null subtraction + Bonferroni union bound
@@ -203,13 +203,18 @@ def solve_yu_altschul_batch_cpu(
         if Lt <= 0 or qe <= qs:
             out[k] = lam0; continue
         t_pssm = np.empty((Lt, 20), dtype=np.float32)
+        n_valid_t = 0
         for j in range(Lt):
             ta = int(t_aa_flat[ts + j])
-            if ta >= 20: ta = 0
+            if ta >= 20: continue
             rc = int(t_rvq_flat[ts + j])
             r0 = rc & 15; r1 = (rc >> 4) & 15; r2 = (rc >> 8) & 15; r3 = (rc >> 12) & 15
             for a in range(20):
-                t_pssm[j, a] = b62[ta, a] + rvq_cb[0, r0, a] + rvq_cb[1, r1, a] + rvq_cb[2, r2, a] + rvq_cb[3, r3, a]
+                t_pssm[n_valid_t, a] = b62[ta, a] + rvq_cb[0, r0, a] + rvq_cb[1, r1, a] + rvq_cb[2, r2, a] + rvq_cb[3, r3, a]
+            n_valid_t += 1
+        if n_valid_t <= 0:
+            out[k] = lam0; continue
+        t_pssm = t_pssm[:n_valid_t]
         out[k] = solve_yu_altschul_lambda(q_aa_flat[qs:qe], t_pssm, aa_bg, lam0, is_protein)
     return out
 
@@ -238,52 +243,82 @@ def _product_mgf_root(pi_qa, pi_ta, b62, pi_q3, pi_t3, m3di_sh, al: float) -> fl
 def solve_joint_product_mgf_ya_batch(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-    t_offsets, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
-) -> np.ndarray:
-    """Truly ungated continuous Product-MGF compositional adjustment (zero length cutoffs!)."""
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
+):
+    """Exact ungated continuous Product-MGF compositional adjustment for the joint channel.
+    Uses pair-specific Dirichlet-shrunk AA (pqa, pta) and 3Di (pq3, pt3) compositions
+    and the exact DP bidirectional compositional bias `mean_bias` (no duplicate 0.5 scaling).
+    """
     P = pair_q_idx.shape[0]
     out = np.ones(P, dtype=np.float32)
     has_tb = t_bias_flat.shape[0] == t_3di_flat.shape[0]
-    N_G = 59
+
+    N_G = 59  # alpha in [0.00, 0.58] step 0.01
     lam_bg_lut = np.empty(N_G, dtype=np.float64)
-    ma_bg_lut = np.empty(N_G, dtype=np.float64)
+    exp_a_lut = np.empty((N_G, 20, 20), dtype=np.float64)
     exp3_lut = np.empty((N_G, 20, 20), dtype=np.float64)
     for gi in range(N_G):
         al_g = 0.01 * gi
         lb = _product_mgf_root(aa_bg_f64, aa_bg_f64, b62, bg3_f64, bg3_f64, m3di, al_g)
         lam_bg_lut[gi] = lb
-        ma = 0.0; om = 1.0 - al_g
         for a in range(20):
             for b in range(20):
-                ma += aa_bg_f64[a] * aa_bg_f64[b] * math.exp(lb * om * b62[a, b])
-                exp3_lut[gi, a, b] = math.exp(lb * al_g * m3di[a, b])
-        ma_bg_lut[gi] = ma
+                va = lb * (1.0 - al_g) * float(b62[a, b])
+                if va > 25.0: va = 25.0
+                exp_a_lut[gi, a, b] = math.exp(va)
+                v3 = lb * al_g * float(m3di[a, b])
+                if v3 > 25.0: v3 = 25.0
+                exp3_lut[gi, a, b] = math.exp(v3)
 
     for k in prange(P):
-        si = pair_q_idx[k]; ti = pair_t_idx[k]
-        qs = q_offsets[si] + pair_q_off[k]; qe = qs + pair_q_len[k]
-        ts = t_offsets[ti]; te = t_offsets[ti + 1]; Lt = te - ts
-        if Lt <= 0 or qe <= qs: continue
-        best_ph = 0; best_al_sum = -1.0
+        si = int(pair_q_idx[k]); ti = int(pair_t_idx[k])
+        qs = int(q_offsets[si]) + int(pair_q_off[k]); Lq = int(pair_q_len[k])
+        ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
+        if Lt <= 0 or Lq <= 0: continue
+
+        best_ph = 0; best_al = -1.0
         for ph in range(3):
             s_al = 0.0
-            for pos in range(qs + ph, qe, 3): s_al += q_alpha_flat[pos]
-            if s_al > best_al_sum: best_al_sum = s_al; best_ph = ph
-        q_cnt = np.zeros(20, dtype=np.float64); q_n = 0.0; al_sum = 0.0; qb_sum = 0.0
-        for pos in range(qs + best_ph, qe, 3):
-            if q_aa_flat[pos] < 20:
-                q_cnt[int(q_3di_flat[pos])] += 1.0; q_n += 1.0; al_sum += q_alpha_flat[pos]; qb_sum += q_bias_flat[pos]
+            for pos in range(ph, Lq, 3): s_al += float(q_alpha_flat[qs + pos])
+            if s_al > best_al: best_al = s_al; best_ph = ph
+
+        qa_cnt = np.zeros(20, dtype=np.float64)
+        q3_cnt = np.zeros(20, dtype=np.float64)
+        q_n = 0.0; al_sum = 0.0; qb_sum = 0.0
+        for pos in range(best_ph, Lq, 3):
+            p = qs + pos
+            qa_i = int(q_aa_flat[p])
+            if qa_i < 20:
+                qa_cnt[qa_i] += 1.0
+                q3_cnt[int(q_3di_flat[p])] += 1.0
+                q_n += 1.0
+                al_sum += float(q_alpha_flat[p])
+                qb_sum += float(q_bias_flat[p])
         if q_n <= 0.0: continue
+
         bq = math.sqrt(q_n) / (q_n + math.sqrt(q_n))
-        pq = np.empty(20, dtype=np.float64)
-        for a in range(20): pq[a] = (1.0 - bq) * (q_cnt[a] / q_n) + bq * bg3_f64[a]
-        t_cnt = np.zeros(20, dtype=np.float64); tb_sum = 0.0
+        pqa = np.empty(20, dtype=np.float64); pq3 = np.empty(20, dtype=np.float64)
+        for a in range(20):
+            pqa[a] = (1.0 - bq) * (qa_cnt[a] / q_n) + bq * aa_bg_f64[a]
+            pq3[a] = (1.0 - bq) * (q3_cnt[a] / q_n) + bq * bg3_f64[a]
+
+        ta_cnt = np.zeros(20, dtype=np.float64)
+        t3_cnt = np.zeros(20, dtype=np.float64)
+        t_n = 0.0; tb_sum = 0.0
         for j in range(ts, te):
-            t_cnt[int(t_3di_flat[j])] += 1.0
-            if has_tb: tb_sum += float(t_bias_flat[j]) * 0.02
-        bt = math.sqrt(float(Lt)) / (float(Lt) + math.sqrt(float(Lt)))
-        pt = np.empty(20, dtype=np.float64)
-        for a in range(20): pt[a] = (1.0 - bt) * (t_cnt[a] / float(Lt)) + bt * bg3_f64[a]
+            ta_i = int(t_aa_flat[j])
+            if ta_i < 20:
+                ta_cnt[ta_i] += 1.0
+                t3_cnt[int(t_3di_flat[j])] += 1.0
+                t_n += 1.0
+                if has_tb: tb_sum += float(t_bias_flat[j]) * 0.02
+        if t_n <= 0.0: continue
+
+        bt = math.sqrt(t_n) / (t_n + math.sqrt(t_n))
+        pta = np.empty(20, dtype=np.float64); pt3 = np.empty(20, dtype=np.float64)
+        for a in range(20):
+            pta[a] = (1.0 - bt) * (ta_cnt[a] / t_n) + bt * aa_bg_f64[a]
+            pt3[a] = (1.0 - bt) * (t3_cnt[a] / t_n) + bt * bg3_f64[a]
 
         al_bar = min(0.58, max(0.0, al_sum / q_n))
         gi = int(round(al_bar * 100.0))
@@ -291,18 +326,23 @@ def solve_joint_product_mgf_ya_batch(
         elif gi >= N_G: gi = N_G - 1
         al_g = 0.01 * gi
         lam_bg_al = lam_bg_lut[gi]
-        mean_bias = (0.5 * (qb_sum / q_n + tb_sum / float(Lt))) if has_tb else (qb_sum / q_n)
-        m3_raw = 0.0
+
+        # Exact DP compositional bias subtracted from m3di: 0.5*(qb + tb) if has_tb else qb!
+        mean_bias = (0.5 * (qb_sum / q_n + tb_sum / t_n)) if has_tb else (qb_sum / q_n)
+
+        ma_raw = 0.0; m3_raw = 0.0
         for a in range(20):
-            pa = pq[a]
-            for b in range(20): m3_raw += pa * pt[b] * exp3_lut[gi, a, b]
-        mgf_at_bg = ma_bg_lut[gi] * m3_raw * math.exp(-lam_bg_al * al_g * 0.5 * mean_bias)
+            pa_q = pqa[a]; p3_q = pq3[a]
+            for b in range(20):
+                ma_raw += pa_q * pta[b] * exp_a_lut[gi, a, b]
+                m3_raw += p3_q * pt3[b] * exp3_lut[gi, a, b]
+        mgf_at_bg = ma_raw * m3_raw * math.exp(-lam_bg_al * al_g * mean_bias)
         if mgf_at_bg <= 1.0: continue
-        m_sh = m3di - 0.5 * mean_bias
-        lam_qt = _product_mgf_root(aa_bg_f64, aa_bg_f64, b62, pq, pt, m_sh, al_g)
+
+        m_sh = m3di - mean_bias
+        lam_qt = _product_mgf_root(pqa, pta, b62, pq3, pt3, m_sh, al_g)
         out[k] = min(1.0, max(0.30, lam_qt / max(0.05, lam_bg_al)))
     return out
-
 
 class EValueCalibrator:
     """Altschul-Gish edge-corrected Gumbel EVD calibrator (robust Gumbel IQR order-statistic estimator)."""
@@ -414,10 +454,16 @@ class EValueCalibrator:
 
 _EV_CPP_LIB = None
 _EV_SO = _Path(__file__).with_name("libparallax_fast.so")
+_NATIVE_ABI_VERSION = 7
 if _EV_SO.exists():
     try:
         _lib = _ctypes.CDLL(str(_EV_SO))
-        if hasattr(_lib, "solve_yu_altschul_batch_cpp") and hasattr(_lib, "solve_joint_product_mgf_ya_cpp"):
+        _abi_fn = getattr(_lib, "parallax_native_abi_version", None)
+        _abi_ok = False
+        if _abi_fn is not None:
+            _abi_fn.restype = _ctypes.c_int32
+            _abi_ok = (int(_abi_fn()) == _NATIVE_ABI_VERSION)
+        if _abi_ok and hasattr(_lib, "solve_yu_altschul_batch_cpp") and hasattr(_lib, "solve_joint_product_mgf_ya_cpp"):
             _lib.solve_yu_altschul_batch_cpp.argtypes = [
                 _ctypes.c_int32,
                 _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
@@ -431,7 +477,7 @@ if _EV_SO.exists():
                 _ctypes.c_int32,
                 _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
                 _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
-                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
+                _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
                 _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
                 _ctypes.c_void_p,
             ]
@@ -479,7 +525,7 @@ def solve_yu_altschul_batch_fast(
 def solve_joint_product_mgf_ya_fast(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-    t_offsets, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
 ) -> np.ndarray:
     P = int(pair_q_idx.shape[0])
     if P == 0: return np.empty(0, dtype=np.float32)
@@ -494,6 +540,7 @@ def solve_joint_product_mgf_ya_fast(
         qal = np.ascontiguousarray(q_alpha_flat, dtype=np.float32)
         qbi = np.ascontiguousarray(q_bias_flat, dtype=np.float32)
         to = np.ascontiguousarray(t_offsets, dtype=np.int64)
+        ta = np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
         t3 = np.ascontiguousarray(t_3di_flat, dtype=np.uint8)
         tb_c = np.ascontiguousarray(t_bias_flat, dtype=np.uint8) if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else None
         tb_ptr = tb_c.ctypes.data if tb_c is not None else 0
@@ -505,14 +552,15 @@ def solve_joint_product_mgf_ya_fast(
         _EV_CPP_LIB.solve_joint_product_mgf_ya_cpp(
             P, pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
             qo.ctypes.data, qa.ctypes.data, q3.ctypes.data, qal.ctypes.data, qbi.ctypes.data,
-            to.ctypes.data, t3.ctypes.data, tb_ptr,
+            to.ctypes.data, ta.ctypes.data, t3.ctypes.data, tb_ptr,
             b2.ctypes.data, m3.ctypes.data, bga.ctypes.data, bg3.ctypes.data, out.ctypes.data,
         )
         return out
+    tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
     return solve_joint_product_mgf_ya_batch(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
         q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-        t_offsets, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
+        t_offsets, t_aa_flat, t_3di_flat, tb_arr, b62, m3di, aa_bg_f64, bg3_f64,
     )
 
 

@@ -1,4 +1,4 @@
-"""PARALLAX v0.6.0 Unit, Parity, Contract & Continuity Test Suite."""
+"""PARALLAX v0.7.0 Unit, Parity, Contract & Continuity Test Suite."""
 
 import numpy as np
 import pytest
@@ -248,8 +248,8 @@ def test_ungated_cpp_numba_evalue_parity_and_continuity():
     ya_cp = solve_yu_altschul_batch_fast(pq, pt, po, pl, qo, qa, to, ta, trvq, rvq_cb, BLOSUM62_NATS, AA_BG_PROBS, 1.0, False)
     assert float(np.max(np.abs(ya_nb - ya_cp))) < 1e-4
 
-    p3_nb = solve_joint_product_mgf_ya_batch(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
-    p3_cp = solve_joint_product_mgf_ya_fast(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
+    p3_nb = solve_joint_product_mgf_ya_batch(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
+    p3_cp = solve_joint_product_mgf_ya_fast(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
     assert float(np.max(np.abs(p3_nb - p3_cp))) < 1e-4
 
     # Verify Product-MGF acts continuously even for short Lt=25 (<30) and Lq=75 (<90) (zero length gate!)
@@ -338,3 +338,130 @@ def test_gpu_cpu_numba_exact_prefilter_parity_long_blastp_and_overflow():
         assert np.array_equal(ct_g1, ct_g2) and np.array_equal(cs_g1, cs_g2)
         assert np.array_equal(ct_g1, ct_cpp)
         assert float(np.max(np.abs(cs_g1 - cs_cpp))) < 1e-4
+
+
+def test_issue1_product_mgf_exact_mean_bias_and_pair_aa_comp():
+    """Regression test for Issue #1: removing duplicate 0.5* on mean_bias prevents helical/biased
+    150-AA pairs from collapsing to the 0.30 floor, and C++ matches Numba with pair shrunk AA comp.
+    """
+    L = 150
+    # Helical 3Di state (e.g. state 17 = V/helix) with realistic local 3Di compositional bias
+    rng = np.random.default_rng(101)
+    qa = np.full(3 * L, 21, dtype=np.uint8); qa[0::3] = rng.integers(0, 20, L, dtype=np.uint8)
+    q3 = np.zeros(3 * L, dtype=np.uint8); q3[0::3] = 17
+    qal = np.zeros(3 * L, dtype=np.float32); qal[0::3] = 0.52
+    qo = np.array([0, 3 * L], dtype=np.int64)
+    qbi = compute_3di_comp_bias_cpu(qo, qa, q3, MAT3DI_NATS, scale=0.95)
+
+    ta = rng.integers(0, 20, L, dtype=np.uint8)
+    t3 = np.full(L, 17, dtype=np.uint8)
+    to = np.array([0, L], dtype=np.int64)
+    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+    bg3 = np.full(20, 0.05, dtype=np.float64)
+
+    pq = np.array([0], np.int32); pt = np.array([0], np.int32)
+    po = np.array([0], np.int32); pl = np.array([3 * L], np.int32)
+    r_nb = solve_joint_product_mgf_ya_batch(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
+    r_cp = solve_joint_product_mgf_ya_fast(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
+    # With exact DP bias subtracted (not double-halved), self-similar helical bias is neutralized (~1.0, not 0.30!)
+    assert float(r_nb[0]) > 0.85, f"Double-halved bias bug regressed: got lam_3d_ratio={r_nb[0]}"
+    assert abs(float(r_nb[0]) - float(r_cp[0])) < 1e-4
+    # Explicitly exercise portable Numba fallback path (_EV_CPP_LIB = None) — regression for B2!
+    import parallax.evalue as _pev
+    _saved = _pev._EV_CPP_LIB
+    try:
+        _pev._EV_CPP_LIB = None
+        r_fb = solve_joint_product_mgf_ya_fast(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3)
+        assert abs(float(r_fb[0]) - float(r_nb[0])) < 1e-6
+    finally:
+        _pev._EV_CPP_LIB = _saved
+
+
+def test_issue2_symmetric_stop_penalty_across_all_kernels():
+    """Regression test for Issue #2: '*' maps to STOP_IDX=20 and stop_pen applies symmetrically on
+    BOTH query stops and subject stops across Numba, C++ AVX/OpenMP, and CUDA DP & traceback.
+    """
+    from parallax.tables import STOP_IDX, UNK_IDX
+    p_arr = protein_to_aa_idx("AC*DX")
+    assert int(p_arr[2]) == STOP_IDX and int(p_arr[4]) == UNK_IDX
+
+    # Construct 100-AA sequence with 10 internal stops in either query OR subject -> must produce identical DP score!
+    rng = np.random.default_rng(202)
+    base_aa = rng.integers(0, 20, 100, dtype=np.uint8)
+    stop_pos = np.arange(8, 98, 9)
+    a_clean = base_aa.copy()
+    a_stops = base_aa.copy(); a_stops[stop_pos] = STOP_IDX
+
+    # Build phase-0 query arrays for clean and stop-containing sequences
+    def _mk_q(arr):
+        q = np.full(3 * len(arr), 21, np.uint8); q[0::3] = arr
+        return q
+    q_clean = _mk_q(a_clean); q_stops = _mk_q(a_stops)
+    qo = np.array([0, len(q_clean), len(q_clean) + len(q_stops)], np.int64)
+    qa_f = np.concatenate([q_clean, q_stops])
+    q3_f = np.zeros(len(qa_f), np.uint8)
+    qal_f = np.zeros(len(qa_f), np.float32); qal_f[0::3] = 0.45
+    qbi_f = np.zeros(len(qa_f), np.float32)
+
+    to = np.array([0, len(a_clean), len(a_clean) + len(a_stops)], np.int64)
+    ta_f = np.concatenate([a_clean, a_stops])
+    t3_f = np.zeros(len(ta_f), np.uint8)
+    trvq_f = np.zeros(len(ta_f), np.uint16)
+    tbi_f = np.zeros(len(ta_f), np.uint8)
+    rvq_cb = np.zeros((4, 16, 20), np.float32)
+
+    # Pair 0: q_stops vs t_clean ; Pair 1: q_clean vs t_stops -> MUST score identically!
+    pq = np.array([1, 0], np.int32); pt = np.array([0, 1], np.int32)
+    po = np.array([0, 0], np.int32); pl = np.array([len(q_clean), len(q_clean)], np.int32)
+
+    # Compare Numba DP, C++ DP, and CUDA DP (if available)
+    se_cpu, sj_cpu = fsw3_dual_score_batch_cpu(
+        pq, pt, po, pl, qo, qa_f, q3_f, qal_f, qbi_f, to, ta_f, t3_f, trvq_f, tbi_f,
+        rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -1.8, False, True,
+    )
+    assert abs(float(se_cpu[0]) - float(se_cpu[1])) < 0.25, f"Asymmetric evo stop score: {se_cpu}"
+    assert abs(float(sj_cpu[0]) - float(sj_cpu[1])) < 0.25, f"Asymmetric jnt stop score: {sj_cpu}"
+
+    # Verify stop-containing target scores strictly lower than clean target (stop penalty actually applied!)
+    se_cln, sj_cln = fsw3_dual_score_batch_cpu(
+        np.array([0], np.int32), np.array([0], np.int32), np.array([0], np.int32), np.array([len(q_clean)], np.int32),
+        qo, qa_f, q3_f, qal_f, qbi_f, to, ta_f, t3_f, trvq_f, tbi_f,
+        rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -1.8, False, True,
+    )
+    assert float(sj_cpu[1]) < float(sj_cln[0]) - 15.0
+
+    # Verify traceback symmetry (CPU C++ vs Numba)
+    tb_cpp = fsw3_traceback_batch_fast(
+        pq, pt, po, pl, qo, qa_f, q3_f, qal_f, qbi_f, to, ta_f, t3_f, trvq_f, tbi_f,
+        rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -1.8,
+    )
+    assert np.array_equal(tb_cpp[0], tb_cpp[1])
+    # Verify native ABI version == 7 guard when compiled native libraries are loaded!
+    import ctypes
+    from parallax import dp as _pdp, prefilter as _ppf, evalue as _pev2
+    for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
+        if lib is not None:
+            fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
+            assert int(fn()) == 7
+    # Also verify CUDA DP stop-codon symmetry when GPU is available
+    import torch
+    if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
+        q_g = {'s_offsets': torch.from_numpy(qo).cuda(), 'q_aa': torch.from_numpy(qa_f).cuda(), 'q_3di': torch.from_numpy(q3_f).cuda(), 'q_alpha': torch.from_numpy(qal_f).cuda(), 'q_bias': torch.from_numpy(qbi_f).cuda()}
+        t_g = {'t_offsets': torch.from_numpy(to).cuda(), 't_aa': torch.from_numpy(ta_f).cuda(), 't_3di': torch.from_numpy(t3_f).cuda(), 't_rvq': torch.from_numpy(trvq_f.view(np.int16)).cuda(), 't_bias': torch.from_numpy(tbi_f).cuda()}
+        se_cu, sj_cu = _pdp.fsw3_dual_score_batch_cuda(pq, pt, po, pl, q_g, t_g, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -1.8, False, True)
+        assert abs(float(se_cu[0]) - float(se_cu[1])) < 0.25 and abs(float(sj_cu[0]) - float(sj_cu[1])) < 0.25
+
+
+def test_issue3_offline_esm_from_config_zero_network():
+    """Regression test for Issue #3: ParallaxESM3Di instantiates cleanly from EsmConfig without
+    downloading HuggingFace pretrained weights.
+    """
+    import torch
+    from parallax.esm3di import ParallaxESM3Di
+    m = ParallaxESM3Di("facebook/esm2_t12_35M_UR50D", from_pretrained_backbone=False)
+    assert m.hidden_size == 480
+    ids = torch.tensor([[0, 5, 6, 7, 2]], dtype=torch.long)
+    am = torch.ones_like(ids)
+    with torch.no_grad():
+        ps, l3, h = m(ids, am)
+    assert ps.shape == (1, 3, 20) and l3.shape == (1, 3, 20) and h.shape == (1, 3, 480)

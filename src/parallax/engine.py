@@ -1,4 +1,4 @@
-"""PARALLAX v0.6 Unified Public Engine: `index()`, `search()`, `calibrate_alp()`.
+"""PARALLAX v0.7 Unified Public Engine: `index()`, `search()`, `calibrate_alp()`.
 One continuous, zero-tuning-knob pipeline across all database sizes and query lengths:
   - Unified 4-shape spaced 6-M11 + 2-shape 5-3Di 1-hit sparse prefilter (CUDA GPU / C++ OpenMP / Numba)
   - Always-on per-window dense embedding retrieval (computed in a single neural forward pass)
@@ -55,13 +55,13 @@ from .evalue import (
     score_survivors_batch_numba,
 )
 
-# Verified GitHub Releases pretrained model archive (MIT-licensed, v0.6.0 two-distribution calibration)
-DEFAULT_MODEL_NAME = "parallax_esm35m_v06"
+# Verified GitHub Releases pretrained model archive (MIT-licensed, v0.7.0 two-distribution calibration)
+DEFAULT_MODEL_NAME = "parallax_esm35m_v07"
 DEFAULT_MODEL_URL = (
-    "https://github.com/openevidence/parallax/releases/download/v0.6.0/"
-    "parallax_esm35m_v0.6.0.tar.gz"
+    "https://github.com/openevidence/parallax/releases/download/v0.7.0/"
+    "parallax_esm35m_v0.7.0.tar.gz"
 )
-DEFAULT_MODEL_SHA256 = "051c7a3516b6172bac27cf8e360da3edd2813ee346db30396f45a17a56506295"
+DEFAULT_MODEL_SHA256 = "b7f8a02c1b12d224f1d5ee38b663e722ca3778bd5c10ddc8eec382b86fe088d0"
 
 # Fixed algorithmic constants (audited openly in README.md)
 WINDOW_SIZE_NT = 1050
@@ -192,8 +192,8 @@ class ParallaxModels:
             self.cal_evo = EValueCalibrator.from_dict(ad["evo"])
             self.cal_joint = EValueCalibrator.from_dict(ad["joint"])
         else:
-            self.cal_evo = EValueCalibrator(lam0=0.8610, K0=0.07827, fs_pen=4.2, h_entropy=BLOSUM62_REL_ENTROPY_NATS, lam_rev=0.830, K_rev=0.0698)
-            self.cal_joint = EValueCalibrator(lam0=0.4407, K0=0.000034, fs_pen=4.2, h_entropy=JOINT_REL_ENTROPY_NATS, lam_rev=0.950, K_rev=0.0191)
+            self.cal_evo = EValueCalibrator(lam0=0.8610, K0=0.07829, fs_pen=4.2, h_entropy=BLOSUM62_REL_ENTROPY_NATS, lam_rev=0.830, K_rev=0.0698)
+            self.cal_joint = EValueCalibrator(lam0=0.4376, K0=0.000033, fs_pen=4.2, h_entropy=JOINT_REL_ENTROPY_NATS, lam_rev=0.950, K_rev=0.0191)
 
 
 class ParallaxIndex:
@@ -563,6 +563,7 @@ def search(
     ge: float = 0.55,
     fs: float = 4.2,
     stop_pen: float = -1.8,
+    keep_nonoverlapping_hsps: bool = False,
     return_stats: bool = False,
 ):
     """Unified translated DNA/RNA -> protein (`blastx`) search (zero DB-size or length cliffs)."""
@@ -766,7 +767,7 @@ def search(
         lam_3d_ratio = solve_joint_product_mgf_ya_fast(
             pq_n, pt_n, po_n, pl_n,
             qdata["s_offsets"], qdata["q_aa_flat"], qdata["q_3di_flat"], q_alpha_joint, q_bias,
-            idx.t_offsets, idx.t_3di, idx.t_bias, BLOSUM62_NATS, MAT3DI_NATS,
+            idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_bias, BLOSUM62_NATS, MAT3DI_NATS,
             models.aa_bg.astype(np.float64), idx.bg3_f64,
         ) if use_joint_channel else np.ones(len(nom_idx), dtype=np.float32)
 
@@ -778,22 +779,33 @@ def search(
             cal_joint.lam0, cal_joint.K0, cal_joint.h_entropy, cal_joint.lam_rev, cal_joint.K_rev,
             use_joint_channel, False,
         )
-        per_q_best = [{} for _ in range(Nq)]
         pass_i = np.nonzero(ev_arr <= evalue)[0]
-        for ii in pass_i:
-            k = int(nom_idx[ii]); qi = int(pair_q[k]) >> 1; ti = int(pair_t[k])
-            ev = float(ev_arr[ii]); bits = float(bits_arr[ii]); ch_j = bool(chj_arr[ii])
-            prev = per_q_best[qi].get(ti)
-            if prev is None or (ev < prev[0]) or (ev == prev[0] and bits > prev[1]):
-                per_q_best[qi][ti] = (ev, bits, k, ch_j)
+        if keep_nonoverlapping_hsps:
+            per_q_all: list[list[tuple[int, float, float, int, bool]]] = [[] for _ in range(Nq)]
+            for ii in pass_i:
+                k = int(nom_idx[ii]); qi = int(pair_q[k]) >> 1; ti = int(pair_t[k])
+                per_q_all[qi].append((ti, float(ev_arr[ii]), float(bits_arr[ii]), k, bool(chj_arr[ii])))
+            fin_meta = []
+            for qi in range(Nq):
+                # Keep all surviving window hits per (query, target) prior to coordinate non-overlap filtering
+                items = sorted(per_q_all[qi], key=lambda x: (x[1], -x[2]))[: max_target_seqs * 8]
+                for ti, ev, bits, k, ch_j in items:
+                    fin_meta.append((qi, ti, ev, bits, k, ch_j))
+        else:
+            per_q_best = [{} for _ in range(Nq)]
+            for ii in pass_i:
+                k = int(nom_idx[ii]); qi = int(pair_q[k]) >> 1; ti = int(pair_t[k])
+                ev = float(ev_arr[ii]); bits = float(bits_arr[ii]); ch_j = bool(chj_arr[ii])
+                prev = per_q_best[qi].get(ti)
+                if prev is None or (ev < prev[0]) or (ev == prev[0] and bits > prev[1]):
+                    per_q_best[qi][ti] = (ev, bits, k, ch_j)
+            fin_meta = []
+            for qi in range(Nq):
+                items = sorted(per_q_best[qi].items(), key=lambda x: (x[1][0], -x[1][1]))[:max_target_seqs]
+                for ti, (ev, bits, k, ch_j) in items:
+                    fin_meta.append((qi, ti, ev, bits, k, ch_j))
     else:
-        per_q_best = [{} for _ in range(Nq)]
-
-    fin_meta = []
-    for qi in range(Nq):
-        items = sorted(per_q_best[qi].items(), key=lambda x: (x[1][0], -x[1][1]))[:max_target_seqs]
-        for ti, (ev, bits, k, ch_j) in items:
-            fin_meta.append((qi, ti, ev, bits, k, ch_j))
+        fin_meta = []
 
     out_lines = []
     if fin_meta:
@@ -819,6 +831,8 @@ def search(
                 tb_j = fsw3_traceback_batch_fast(pair_q[fk], pair_t[fk], pair_off[fk], pair_len[fk], *fb_j)
             for li, oi in enumerate(jnt_rows): tb_all[oi] = tb_j[li]
 
+        kept_spans: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        kept_per_q = [0] * Nq
         for idx_r, (qi, ti, ev, bits, k, ch_j) in enumerate(fin_meta):
             a_qs, a_qe, a_ts, a_te, alen, n_id, n_mm, n_go, _ = [int(v) for v in tb_all[idx_r]]
             if alen <= 0: continue
@@ -827,6 +841,19 @@ def search(
                 qstart = off + a_qs + 1; qend = off + a_qe + 3
             else:
                 qstart = q_nt - (off + a_qs); qend = q_nt - (off + a_qe + 2)
+            if keep_nonoverlapping_hsps:
+                if kept_per_q[qi] >= max_target_seqs: continue
+                lo, hi = (qstart, qend) if qstart <= qend else (qend, qstart)
+                sp_list = kept_spans.setdefault((qi, ti), [])
+                ov_found = False
+                for p_lo, p_hi in sp_list:
+                    ov = min(hi, p_hi) - max(lo, p_lo) + 1
+                    min_l = max(1, min(hi - lo + 1, p_hi - p_lo + 1))
+                    if ov >= 0.5 * min_l:
+                        ov_found = True; break
+                if ov_found: continue
+                sp_list.append((lo, hi))
+                kept_per_q[qi] += 1
             pident = 100.0 * n_id / float(alen)
             out_lines.append(
                 f"{q_names[qi]}\t{idx.names[ti]}\t{pident:.1f}\t{alen}\t{n_mm}\t{n_go}\t"

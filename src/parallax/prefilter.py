@@ -1,4 +1,4 @@
-"""PARALLAX v0.6 Unified Dual-Alphabet Prefilter (4 spaced 6-M11 + 2 5-3Di shapes, uniform 1-hit).
+"""PARALLAX v0.7 Unified Dual-Alphabet Prefilter (4 spaced 6-M11 + 2 5-3Di shapes, uniform 1-hit).
 Runs the exact same mathematical prefilter across all database sizes on CUDA GPU (HBM3 persistent-CTA
 kernel when VRAM permits), C++ OpenMP, or Numba fallback.
 """
@@ -272,10 +272,17 @@ def prefilter_unified_numba(
 
 _FAST_PREF_LIB = None
 _PREF_SO = Path(__file__).with_name("libparallax_fast.so")
+_NATIVE_ABI_VERSION = 7
+def _pf_check_abi(lib) -> bool:
+    fn = getattr(lib, "parallax_native_abi_version", None)
+    if fn is None: return False
+    fn.restype = ctypes.c_int32
+    return int(fn()) == _NATIVE_ABI_VERSION
+
 if _PREF_SO.exists():
     try:
         _lib = ctypes.CDLL(str(_PREF_SO))
-        if hasattr(_lib, "prefilter_unified_cpp"):
+        if _pf_check_abi(_lib) and hasattr(_lib, "prefilter_unified_cpp"):
             _lib.prefilter_unified_cpp.argtypes = (
                 [ctypes.c_int32] + [ctypes.c_void_p] * 33
                 + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_int32]

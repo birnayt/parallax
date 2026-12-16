@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 import argparse
+import platform
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 import torch
 from . import __version__
@@ -22,24 +24,50 @@ def _find_shared_libgomp(cxx_path: str) -> str | None:
     return None
 
 
+def _find_macos_libomp() -> tuple[Path, Path] | None:
+    for prefix in (Path("/opt/homebrew/opt/libomp"), Path("/usr/local/opt/libomp")):
+        inc, lib = prefix / "include", prefix / "lib"
+        if (inc / "omp.h").exists() and (lib / "libomp.dylib").exists():
+            return inc, lib
+    return None
+
+
 def build_native(cxx: str = "g++", nvcc: str = "nvcc", cuda_arch: str = "auto"):
     pkg_dir = Path(__file__).parent
     csrc = pkg_dir / "csrc"
+    if cxx == "g++" and sys.platform == "darwin" and not shutil.which("g++") and shutil.which("clang++"):
+        cxx = "clang++"
     cxx_bin = shutil.which(cxx) or (cxx if Path(cxx).exists() else None)
     if cxx_bin:
         try:
             obj = pkg_dir / "_parallax_fast.o"
             out_so = pkg_dir / "libparallax_fast.so"
-            subprocess.run(
-                [cxx_bin, "-O3", "-march=native", "-fopenmp", "-fPIC", "-c", str(csrc / "parallax_fast.cpp"), "-o", str(obj)],
-                check=True,
-            )
-            libgomp = _find_shared_libgomp(cxx_bin)
-            if libgomp:
-                link_cmd = [cxx_bin, "-shared", str(obj), libgomp, f"-Wl,-rpath,{Path(libgomp).parent}", "-o", str(out_so)]
+            is_macos = (sys.platform == "darwin")
+            is_arm = platform.machine().lower() in ("arm64", "aarch64")
+            arch_flags = ["-mcpu=native"] if (is_macos and is_arm) else ([] if is_arm else ["-march=native"])
+
+            if is_macos:
+                mac_omp = _find_macos_libomp()
+                if mac_omp is not None:
+                    omp_inc, omp_lib = mac_omp
+                    ver_out = subprocess.run([cxx_bin, "--version"], capture_output=True, text=True).stdout.lower()
+                    omp_flags = ["-Xpreprocessor", "-fopenmp"] if "clang" in ver_out else ["-fopenmp"]
+                    c_cmd = [cxx_bin, "-O3", *arch_flags, *omp_flags, f"-I{omp_inc}", "-fPIC", "-c", str(csrc / "parallax_fast.cpp"), "-o", str(obj)]
+                    l_cmd = [cxx_bin, "-shared", str(obj), f"-L{omp_lib}", "-lomp", f"-Wl,-rpath,{omp_lib}", "-o", str(out_so)]
+                else:
+                    print("[parallax] macOS libomp not found; building single-threaded native C++ (run `brew install libomp` for OpenMP).")
+                    c_cmd = [cxx_bin, "-O3", *arch_flags, "-fPIC", "-c", str(csrc / "parallax_fast.cpp"), "-o", str(obj)]
+                    l_cmd = [cxx_bin, "-shared", str(obj), "-o", str(out_so)]
             else:
-                link_cmd = [cxx_bin, "-shared", "-fopenmp", str(obj), "-o", str(out_so)]
-            subprocess.run(link_cmd, check=True)
+                c_cmd = [cxx_bin, "-O3", *arch_flags, "-fopenmp", "-fPIC", "-c", str(csrc / "parallax_fast.cpp"), "-o", str(obj)]
+                libgomp = _find_shared_libgomp(cxx_bin)
+                if libgomp:
+                    l_cmd = [cxx_bin, "-shared", str(obj), libgomp, f"-Wl,-rpath,{Path(libgomp).parent}", "-o", str(out_so)]
+                else:
+                    l_cmd = [cxx_bin, "-shared", "-fopenmp", str(obj), "-o", str(out_so)]
+
+            subprocess.run(c_cmd, check=True)
+            subprocess.run(l_cmd, check=True)
             obj.unlink(missing_ok=True)
             print(f"Built {out_so}")
         except subprocess.CalledProcessError as exc:

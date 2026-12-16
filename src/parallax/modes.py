@@ -1,4 +1,4 @@
-"""PARALLAX v0.6 Multi-Mode Alignment Engine: `blastp`, `tblastn`, and `tblastx`.
+"""PARALLAX v0.7 Multi-Mode Alignment Engine: `blastp`, `tblastn`, and `tblastx`.
 Reuses the exact same distilled structural-evolutionary encoder, unified 6-M11 + 5-3Di
 1-hit index + always-on dense retrieval, native CUDA/AVX-512/AVX2/Numba kernels, and
 continuous 3-layer E-value engine as `blastx` — writing standard 12-column BLAST `outfmt 6`.
@@ -239,7 +239,7 @@ def blastp(
         lam_3d_ratio = solve_joint_product_mgf_ya_fast(
             pair_q[nom_idx], pair_t[nom_idx], pair_off[nom_idx], pair_len[nom_idx],
             s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
-            idx.t_offsets, idx.t_3di, idx.t_bias, BLOSUM62_NATS, MAT3DI_NATS,
+            idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_bias, BLOSUM62_NATS, MAT3DI_NATS,
             models.aa_bg.astype(np.float64), idx.bg3_f64,
         ) if use_joint_channel else np.ones(len(nom_idx), dtype=np.float32)
     else:
@@ -352,7 +352,7 @@ def tblastn(
         raw_lines, st = search(
             subject_nuc_fasta, q_idx, out_tsv=None, models=models,
             evalue=inner_ev, max_target_seqs=inner_max_t,
-            use_joint_channel=use_joint_channel, return_stats=True,
+            use_joint_channel=use_joint_channel, keep_nonoverlapping_hsps=True, return_stats=True,
         )
 
     per_prot: dict[str, list[tuple[float, float, str]]] = {}
@@ -410,55 +410,101 @@ def tblastx(
             return ph + 3 * (aa_s - 1) + 1, ph + 3 * (aa_e - 1) + 3
         return nt_len - (ph + 3 * (aa_s - 1)), nt_len - (ph + 3 * (aa_e - 1) + 2)
 
-    with tempfile.TemporaryDirectory(prefix="parallax_tblastx_") as tmpd:
-        tmpd_p = Path(tmpd)
-        s_prot_fa = tmpd_p / "subj_6f.faa"
-        s_meta: dict[str, tuple[str, int, int, int]] = {}
-        with open(s_prot_fa, "w") as fw:
-            for sid, dna in subj_recs:
+    def _write_6f(recs, out_fa: Path) -> dict[str, tuple[str, int, int, int]]:
+        meta: dict[str, tuple[str, int, int, int]] = {}
+        with open(out_fa, "w") as fw:
+            for rid, dna in recs:
                 nt_len = len(dna)
                 _, fa, _, ra = dna_to_2strand_codons(dna)
                 for strand, arr in ((0, fa), (1, ra)):
                     for ph in range(3):
                         fr = arr[ph::3]
                         if len(fr) >= 3:
-                            fid = f"{sid}__s{strand}_f{ph}"
-                            s_meta[fid] = (sid, strand, ph, nt_len)
+                            fid = f"{rid}__s{strand}_f{ph}"
+                            meta[fid] = (rid, strand, ph, nt_len)
                             pstr = "".join(AA_ALPHABET[a] if a < 20 else ("*" if a == STOP_IDX else "X") for a in fr)
                             fw.write(f">{fid}\n{pstr}\n")
+        return meta
 
-        if not s_meta:
+    q_len_map = {h: max(1.0, float(len(s))) for h, s in q_recs}
+    s_len_map = {h: max(1.0, float(len(s))) for h, s in subj_recs}
+    tot_q_nt = float(sum(q_len_map.values()))
+    tot_s_nt = float(sum(s_len_map.values()))
+
+    with tempfile.TemporaryDirectory(prefix="parallax_tblastx_") as tmpd:
+        tmpd_p = Path(tmpd)
+        s_prot_fa = tmpd_p / "subj_6f.faa"
+        s_meta = _write_6f(subj_recs, s_prot_fa)
+        q_prot_fa = tmpd_p / "query_6f.faa"
+        q_meta = _write_6f(q_recs, q_prot_fa)
+        if not s_meta or not q_meta:
             if out_tsv: Path(out_tsv).write_text("")
             return ([], {"n_queries": len(q_recs), "n_hits_out": 0, "t_total_s": round(time.perf_counter() - t0, 3)}) if return_stats else []
 
+        # Direction 1: query DNA (frameshift-capable) -> subject 6-frame proteins
         s_idx = index(s_prot_fa, tmpd_p / "subj_idx", models=models)
-        raw_lines, _ = search(
+        raw_fwd, _ = search(
             query_nuc_fasta, s_idx, out_tsv=None, models=models,
             evalue=evalue, max_target_seqs=max_target_seqs * 6,
-            use_joint_channel=use_joint_channel, return_stats=True,
+            use_joint_channel=use_joint_channel, keep_nonoverlapping_hsps=True, return_stats=True,
+        )
+        # Direction 2: subject DNA (frameshift-capable) -> query 6-frame proteins (bridges subject-side frameshifts!)
+        q_idx = index(q_prot_fa, tmpd_p / "query_idx", models=models)
+        min_sc = (min(q_len_map.values()) / max(1.0, tot_q_nt)) * (tot_s_nt / max(1.0, max(s_len_map.values())))
+        rev_inner_ev = min(1e6, max(evalue, evalue * max(1.0, 1.0 / max(1e-12, min_sc)) * 1.1))
+        raw_rev, _ = search(
+            subject_nuc_fasta, q_idx, out_tsv=None, models=models,
+            evalue=rev_inner_ev, max_target_seqs=max(max_target_seqs * 6, min(q_idx.n_targets, 5000)),
+            use_joint_channel=use_joint_channel, keep_nonoverlapping_hsps=True, return_stats=True,
         )
 
-    per_q: dict[str, dict[str, tuple[float, float, str]]] = {}
-    for line in raw_lines:
+    # Merge both directions, retaining non-overlapping HSPs per (qid, sid) and keeping best E/bits on overlap!
+    cand_per_q: dict[str, list[tuple[float, float, str, int, int, int, int, str]]] = {}
+    for line in raw_fwd:
         cols = line.rstrip("\n").split("\t")
         qid, sfid = cols[0], cols[1]
         if sfid not in s_meta: continue
         sid, strand, ph, nt_len = s_meta[sfid]
-        s_nt_s, s_nt_e = _aa_to_nt(strand, ph, int(cols[8]), int(cols[9]), nt_len)
+        qs, qe = int(cols[6]), int(cols[7])
+        ss, se = _aa_to_nt(strand, ph, int(cols[8]), int(cols[9]), nt_len)
         ev_v, bits_v = float(cols[10]), float(cols[11])
-        out_l = (
-            f"{qid}\t{sid}\t{cols[2]}\t{cols[3]}\t{cols[4]}\t{cols[5]}\t"
-            f"{cols[6]}\t{cols[7]}\t{s_nt_s}\t{s_nt_e}\t{cols[10]}\t{cols[11]}\n"
-        )
-        qd = per_q.setdefault(qid, {})
-        prev = qd.get(sid)
-        if prev is None or (ev_v < prev[0]) or (ev_v == prev[0] and bits_v > prev[1]):
-            qd[sid] = (ev_v, bits_v, out_l)
+        out_l = f"{qid}\t{sid}\t{cols[2]}\t{cols[3]}\t{cols[4]}\t{cols[5]}\t{qs}\t{qe}\t{ss}\t{se}\t{ev_v:.3e}\t{bits_v:.1f}\n"
+        cand_per_q.setdefault(qid, []).append((ev_v, bits_v, sid, qs, qe, ss, se, out_l))
+
+    for line in raw_rev:
+        cols = line.rstrip("\n").split("\t")
+        sid, qfid = cols[0], cols[1]
+        if qfid not in q_meta: continue
+        qid, strand, ph, nt_len = q_meta[qfid]
+        ss, se = int(cols[6]), int(cols[7])
+        qs, qe = _aa_to_nt(strand, ph, int(cols[8]), int(cols[9]), nt_len)
+        scale = (q_len_map.get(qid, 100.0) / max(1.0, tot_q_nt)) * (tot_s_nt / s_len_map.get(sid, 100.0))
+        ev_v = float(cols[10]) * scale
+        bits_v = float(cols[11])
+        if ev_v <= evalue:
+            out_l = f"{qid}\t{sid}\t{cols[2]}\t{cols[3]}\t{cols[4]}\t{cols[5]}\t{qs}\t{qe}\t{ss}\t{se}\t{ev_v:.3e}\t{bits_v:.1f}\n"
+            cand_per_q.setdefault(qid, []).append((ev_v, bits_v, sid, qs, qe, ss, se, out_l))
 
     out_lines = []
     for qid, _ in q_recs:
-        items = sorted(per_q.get(qid, {}).values(), key=lambda x: (x[0], -x[1]))[:max_target_seqs]
-        out_lines.extend(it[2] for it in items)
+        cands = sorted(cand_per_q.get(qid, []), key=lambda x: (x[0], -x[1]))
+        kept_by_sid: dict[str, list[tuple[int, int, int, int]]] = {}
+        n_q_kept = 0
+        for ev_v, bits_v, sid, qs, qe, ss, se, out_l in cands:
+            if n_q_kept >= max_target_seqs: break
+            qlo, qhi = (qs, qe) if qs <= qe else (qe, qs)
+            slo, shi = (ss, se) if ss <= se else (se, ss)
+            sp = kept_by_sid.setdefault(sid, [])
+            ov_dup = False
+            for pq0, pq1, ps0, ps1 in sp:
+                ov_q = min(qhi, pq1) - max(qlo, pq0) + 1
+                ov_s = min(shi, ps1) - max(slo, ps0) + 1
+                if ov_q >= 0.5 * max(1, min(qhi - qlo + 1, pq1 - pq0 + 1)) and ov_s >= 0.5 * max(1, min(shi - slo + 1, ps1 - ps0 + 1)):
+                    ov_dup = True; break
+            if ov_dup: continue
+            sp.append((qlo, qhi, slo, shi))
+            out_lines.append(out_l)
+            n_q_kept += 1
 
     if out_tsv is not None:
         Path(out_tsv).write_text("".join(out_lines))
