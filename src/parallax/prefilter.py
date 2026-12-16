@@ -1,16 +1,17 @@
-"""PARALLAX v0.5 Unified Dual-Alphabet Prefilter (6-M11 + 5-3Di, uniform 1-hit).
-Uses one single indexing and seeding recipe across all database sizes with smooth continuous
-secondary-diagonal accumulation and automatic Numba fallback if libparallax_fast.so is absent.
+"""PARALLAX v0.6 Unified Dual-Alphabet Prefilter (4 spaced 6-M11 + 2 5-3Di shapes, uniform 1-hit).
+Runs the exact same mathematical prefilter across all database sizes on CUDA GPU (HBM3 persistent-CTA
+kernel when VRAM permits), C++ OpenMP, or Numba fallback.
 """
 
 from __future__ import annotations
 import ctypes
 from pathlib import Path
 import numpy as np
+import torch
 from numba import njit, prange
 from .tables import AA_ALPHABET
+from .dp import _CUDA_LIB, _ensure_cuda_tables
 
-# Murphy-11 reduced amino-acid alphabet (11 physico-chemical equivalence classes)
 M11_GROUPS = ["LVIM", "C", "A", "G", "S", "T", "P", "FYW", "EDNQ", "KR", "H"]
 AA2M11 = np.full(22, 11, dtype=np.uint8)
 for _gi, _grp in enumerate(M11_GROUPS):
@@ -19,23 +20,25 @@ for _gi, _grp in enumerate(M11_GROUPS):
 
 
 @njit(cache=True)
-def build_m11_6mer_csr(t_offsets: np.ndarray, t_aa_flat: np.ndarray, aa2m11: np.ndarray, stride: int = 1, spaced: bool = False):
-    """Build CSR index over 11^6 = 1,771,561 Murphy-11 6-mers (contiguous 111111 or spaced 1101111)."""
+def build_m11_6mer_csr(t_offsets: np.ndarray, t_aa_flat: np.ndarray, aa2m11: np.ndarray, stride: int = 1, pattern: int = 0):
+    """Build CSR index over 11^6 = 1,771,561 Murphy-11 6-mers.
+    pattern: 0='111111' (span 6), 1='1101111' (span 7), 2='1110111' (span 7), 3='11010111' (span 8).
+    """
     K = 1771561
     Nt = t_offsets.shape[0] - 1
-    span = 7 if spaced else 6
+    if pattern == 0: o2, o3, o4, o5, span = 2, 3, 4, 5, 6
+    elif pattern == 1: o2, o3, o4, o5, span = 3, 4, 5, 6, 7
+    elif pattern == 2: o2, o3, o4, o5, span = 2, 4, 5, 6, 7
+    else: o2, o3, o4, o5, span = 3, 5, 6, 7, 8
+
     counts = np.zeros(K, dtype=np.int64)
     for ti in range(Nt):
         ts = t_offsets[ti]; te = t_offsets[ti + 1]; L = te - ts
         if L < span: continue
         for pos in range(0, L - span + 1, stride):
             c0 = aa2m11[t_aa_flat[ts + pos]]; c1 = aa2m11[t_aa_flat[ts + pos + 1]]
-            if spaced:
-                c2 = aa2m11[t_aa_flat[ts + pos + 3]]; c3 = aa2m11[t_aa_flat[ts + pos + 4]]
-                c4 = aa2m11[t_aa_flat[ts + pos + 5]]; c5 = aa2m11[t_aa_flat[ts + pos + 6]]
-            else:
-                c2 = aa2m11[t_aa_flat[ts + pos + 2]]; c3 = aa2m11[t_aa_flat[ts + pos + 3]]
-                c4 = aa2m11[t_aa_flat[ts + pos + 4]]; c5 = aa2m11[t_aa_flat[ts + pos + 5]]
+            c2 = aa2m11[t_aa_flat[ts + pos + o2]]; c3 = aa2m11[t_aa_flat[ts + pos + o3]]
+            c4 = aa2m11[t_aa_flat[ts + pos + o4]]; c5 = aa2m11[t_aa_flat[ts + pos + o5]]
             if c0 < 11 and c1 < 11 and c2 < 11 and c3 < 11 and c4 < 11 and c5 < 11:
                 counts[((((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4) * 11 + c5] += 1
     indptr = np.zeros(K + 1, dtype=np.int64)
@@ -49,12 +52,8 @@ def build_m11_6mer_csr(t_offsets: np.ndarray, t_aa_flat: np.ndarray, aa2m11: np.
         if L < span: continue
         for pos in range(0, L - span + 1, stride):
             c0 = aa2m11[t_aa_flat[ts + pos]]; c1 = aa2m11[t_aa_flat[ts + pos + 1]]
-            if spaced:
-                c2 = aa2m11[t_aa_flat[ts + pos + 3]]; c3 = aa2m11[t_aa_flat[ts + pos + 4]]
-                c4 = aa2m11[t_aa_flat[ts + pos + 5]]; c5 = aa2m11[t_aa_flat[ts + pos + 6]]
-            else:
-                c2 = aa2m11[t_aa_flat[ts + pos + 2]]; c3 = aa2m11[t_aa_flat[ts + pos + 3]]
-                c4 = aa2m11[t_aa_flat[ts + pos + 4]]; c5 = aa2m11[t_aa_flat[ts + pos + 5]]
+            c2 = aa2m11[t_aa_flat[ts + pos + o2]]; c3 = aa2m11[t_aa_flat[ts + pos + o3]]
+            c4 = aa2m11[t_aa_flat[ts + pos + o4]]; c5 = aa2m11[t_aa_flat[ts + pos + o5]]
             if c0 < 11 and c1 < 11 and c2 < 11 and c3 < 11 and c4 < 11 and c5 < 11:
                 k = ((((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4) * 11 + c5
                 idx = cur[k]; pt[idx] = ti; pp[idx] = pos if pos < 65535 else 65535; cur[k] = idx + 1
@@ -144,13 +143,82 @@ def _ungapped_diag_dual(
     return ue if ue > uj else uj
 
 
+@njit(cache=True)
+def _eval_key_numba(t_i: int, pos: int, q_aa_w, q_3d_w, aa2m11) -> int:
+    if t_i == 0:
+        c0 = int(aa2m11[q_aa_w[pos]]); c1 = int(aa2m11[q_aa_w[pos + 3]]); c2 = int(aa2m11[q_aa_w[pos + 6]])
+        c3 = int(aa2m11[q_aa_w[pos + 9]]); c4 = int(aa2m11[q_aa_w[pos + 12]]); c5 = int(aa2m11[q_aa_w[pos + 15]])
+        if c0 < 11 and c1 < 11 and c2 < 11 and c3 < 11 and c4 < 11 and c5 < 11:
+            return ((((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4) * 11 + c5
+    elif t_i == 1:
+        c0 = int(aa2m11[q_aa_w[pos]]); c1 = int(aa2m11[q_aa_w[pos + 3]]); c3 = int(aa2m11[q_aa_w[pos + 9]])
+        c4 = int(aa2m11[q_aa_w[pos + 12]]); c5 = int(aa2m11[q_aa_w[pos + 15]]); c6 = int(aa2m11[q_aa_w[pos + 18]])
+        if c0 < 11 and c1 < 11 and c3 < 11 and c4 < 11 and c5 < 11 and c6 < 11:
+            return ((((c0 * 11 + c1) * 11 + c3) * 11 + c4) * 11 + c5) * 11 + c6
+    elif t_i == 2:
+        c0 = int(aa2m11[q_aa_w[pos]]); c1 = int(aa2m11[q_aa_w[pos + 3]]); c2 = int(aa2m11[q_aa_w[pos + 6]])
+        c4 = int(aa2m11[q_aa_w[pos + 12]]); c5 = int(aa2m11[q_aa_w[pos + 15]]); c6 = int(aa2m11[q_aa_w[pos + 18]])
+        if c0 < 11 and c1 < 11 and c2 < 11 and c4 < 11 and c5 < 11 and c6 < 11:
+            return ((((c0 * 11 + c1) * 11 + c2) * 11 + c4) * 11 + c5) * 11 + c6
+    elif t_i == 3:
+        c0 = int(aa2m11[q_aa_w[pos]]); c1 = int(aa2m11[q_aa_w[pos + 3]]); c3 = int(aa2m11[q_aa_w[pos + 9]])
+        c5 = int(aa2m11[q_aa_w[pos + 15]]); c6 = int(aa2m11[q_aa_w[pos + 18]]); c7 = int(aa2m11[q_aa_w[pos + 21]])
+        if c0 < 11 and c1 < 11 and c3 < 11 and c5 < 11 and c6 < 11 and c7 < 11:
+            return ((((c0 * 11 + c1) * 11 + c3) * 11 + c5) * 11 + c6) * 11 + c7
+    elif t_i == 4:
+        if q_aa_w[pos] < 20 and q_aa_w[pos + 3] < 20 and q_aa_w[pos + 6] < 20 and q_aa_w[pos + 9] < 20 and q_aa_w[pos + 12] < 20:
+            return ((((int(q_3d_w[pos]) * 20 + int(q_3d_w[pos + 3])) * 20 + int(q_3d_w[pos + 6])) * 20 + int(q_3d_w[pos + 9])) * 20 + int(q_3d_w[pos + 12]))
+    else:
+        if q_aa_w[pos] < 20 and q_aa_w[pos + 3] < 20 and q_aa_w[pos + 9] < 20 and q_aa_w[pos + 12] < 20 and q_aa_w[pos + 15] < 20:
+            return ((((int(q_3d_w[pos]) * 20 + int(q_3d_w[pos + 3])) * 20 + int(q_3d_w[pos + 9])) * 20 + int(q_3d_w[pos + 12])) * 20 + int(q_3d_w[pos + 15]))
+    return -1
+
+
+@njit(cache=True)
+def _scan_table_numba(
+    pass_id: int, t_i: int, max_pos: int, indp, pt, pp, max_df: int,
+    q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len: int,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb: bool, b62, m3di, aa2m11,
+    seen, b1_sc, b1_dg, b2_sc, touched, n_t: int,
+) -> int:
+    for pos in range(max_pos):
+        key = _eval_key_numba(t_i, pos, q_aa_w, q_3d_w, aa2m11)
+        if key < 0: continue
+        ls = indp[key]; le = indp[key + 1]; df = le - ls
+        if df <= 0 or df > max_df: continue
+        q_aa_pos = pos // 3
+        for idx in range(ls, le):
+            tid = int(pt[idx]); tpos = int(pp[idx]); diag = q_aa_pos - tpos
+            if pass_id == 0:
+                ts = t_offsets[tid]; te = t_offsets[tid + 1]
+                u = _ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
+                                        t_aa_flat[ts:te], t_3di_flat[ts:te], t_bias_flat[ts:te] if has_tb else t_bias_flat,
+                                        has_tb, te - ts, tpos, b62, m3di)
+                if u >= 2.0:
+                    if seen[tid] == 0:
+                        seen[tid] = 1; b1_sc[tid] = u; b1_dg[tid] = diag; touched[n_t] = tid; n_t += 1
+                    elif u > b1_sc[tid] or (u == b1_sc[tid] and diag > b1_dg[tid]):
+                        b1_sc[tid] = u; b1_dg[tid] = diag
+            else:
+                if seen[tid] == 0: continue
+                dd = abs(diag - b1_dg[tid])
+                if dd <= 3 or dd > 60: continue
+                ts = t_offsets[tid]; te = t_offsets[tid + 1]
+                u = _ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
+                                        t_aa_flat[ts:te], t_3di_flat[ts:te], t_bias_flat[ts:te] if has_tb else t_bias_flat,
+                                        has_tb, te - ts, tpos, b62, m3di)
+                if u >= 2.0 and u > b2_sc[tid]:
+                    b2_sc[tid] = u
+    return n_t
+
+
 @njit(parallel=True, cache=True)
 def prefilter_unified_numba(
     win_q_idx, win_q_off, win_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_bias_flat,
     b62, m3di, aa2m11,
-    m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p,
+    m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
     d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
     n_targets: int, top_k_out: int, max_df: int, min_u_score: float,
     use_aa: bool, use_3di: bool,
@@ -166,127 +234,41 @@ def prefilter_unified_numba(
         q_aa_w = q_aa_flat[qs : qs + q_len]; q_3d_w = q_3di_flat[qs : qs + q_len]
         q_al_w = q_alpha_flat[qs : qs + q_len]; q_bi_w = q_bias_flat[qs : qs + q_len]
 
-        b1_sc = np.zeros(n_targets, dtype=np.float32)
-        b2_sc = np.zeros(n_targets, dtype=np.float32)
-        b1_dg = np.zeros(n_targets, dtype=np.int32)
-        seen = np.zeros(n_targets, dtype=np.uint8)
-        last_dg = np.full(n_targets, -999999, dtype=np.int32)
-        touched = np.empty(n_targets, dtype=np.int32)
-        n_t = 0
+        b1_sc = np.zeros(n_targets, dtype=np.float32); b2_sc = np.zeros(n_targets, dtype=np.float32)
+        b1_dg = np.zeros(n_targets, dtype=np.int32); seen = np.zeros(n_targets, dtype=np.uint8)
+        touched = np.empty(n_targets, dtype=np.int32); n_t = 0
 
-        if use_aa and q_len >= 18:
-            for pos in range(q_len - 15):
-                c0 = int(aa2m11[q_aa_w[pos]])
-                if c0 >= 11: continue
-                c1 = int(aa2m11[q_aa_w[pos + 3]])
-                if c1 >= 11: continue
-                c2 = int(aa2m11[q_aa_w[pos + 6]]); c3 = int(aa2m11[q_aa_w[pos + 9]])
-                c4 = int(aa2m11[q_aa_w[pos + 12]]); c5 = int(aa2m11[q_aa_w[pos + 15]])
-                q_aa_pos = pos // 3
-                if c2 < 11 and c3 < 11 and c4 < 11 and c5 < 11:
-                    k1 = ((((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4) * 11 + c5
-                    ls = m6_ind[k1]; le = m6_ind[k1 + 1]; df = le - ls
-                    if 0 < df <= max_df:
-                        for idx in range(ls, le):
-                            tid = int(m6_t[idx]); tpos = int(m6_p[idx]); diag = q_aa_pos - tpos
-                            if seen[tid] != 0 and abs(diag - last_dg[tid]) <= 2: continue
-                            ts = t_offsets[tid]; te = t_offsets[tid + 1]
-                            u = _ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, t_aa_flat[ts:te], t_3di_flat[ts:te], t_bias_flat[ts:te] if has_tb else t_bias_flat, has_tb, te - ts, tpos, b62, m3di)
-                            if seen[tid] == 0:
-                                seen[tid] = 1; b1_sc[tid] = u; b1_dg[tid] = diag; last_dg[tid] = diag; touched[n_t] = tid; n_t += 1
-                            else:
-                                last_dg[tid] = diag; dd1 = abs(diag - b1_dg[tid])
-                                if dd1 <= 3:
-                                    if u > b1_sc[tid]: b1_sc[tid] = u; b1_dg[tid] = diag
-                                elif dd1 <= 60:
-                                    if u > b1_sc[tid]: b2_sc[tid] = b1_sc[tid]; b1_sc[tid] = u; b1_dg[tid] = diag
-                                    elif u > b2_sc[tid]: b2_sc[tid] = u
-                                elif u > b1_sc[tid]: b1_sc[tid] = u; b1_dg[tid] = diag; b2_sc[tid] = 0.0
-                if pos + 18 < q_len:
-                    c6 = int(aa2m11[q_aa_w[pos + 18]])
-                    if c3 < 11 and c4 < 11 and c5 < 11 and c6 < 11:
-                        k2 = ((((c0 * 11 + c1) * 11 + c3) * 11 + c4) * 11 + c5) * 11 + c6
-                        ls = m6s_ind[k2]; le = m6s_ind[k2 + 1]; df = le - ls
-                        if 0 < df <= max_df:
-                            for idx in range(ls, le):
-                                tid = int(m6s_t[idx]); tpos = int(m6s_p[idx]); diag = q_aa_pos - tpos
-                                if seen[tid] != 0 and abs(diag - last_dg[tid]) <= 2: continue
-                                ts = t_offsets[tid]; te = t_offsets[tid + 1]
-                                u = _ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, t_aa_flat[ts:te], t_3di_flat[ts:te], t_bias_flat[ts:te] if has_tb else t_bias_flat, has_tb, te - ts, tpos, b62, m3di)
-                                if seen[tid] == 0:
-                                    seen[tid] = 1; b1_sc[tid] = u; b1_dg[tid] = diag; last_dg[tid] = diag; touched[n_t] = tid; n_t += 1
-                                else:
-                                    last_dg[tid] = diag; dd1 = abs(diag - b1_dg[tid])
-                                    if dd1 <= 3:
-                                        if u > b1_sc[tid]: b1_sc[tid] = u; b1_dg[tid] = diag
-                                    elif dd1 <= 60:
-                                        if u > b1_sc[tid]: b2_sc[tid] = b1_sc[tid]; b1_sc[tid] = u; b1_dg[tid] = diag
-                                        elif u > b2_sc[tid]: b2_sc[tid] = u
-                                    elif u > b1_sc[tid]: b1_sc[tid] = u; b1_dg[tid] = diag; b2_sc[tid] = 0.0
+        for pass_id in range(2):
+            if pass_id == 1 and n_t == 0: break
+            if use_aa:
+                if q_len - 15 > 0:
+                    n_t = _scan_table_numba(pass_id, 0, q_len - 15, m6_ind, m6_t, m6_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
+                if q_len - 18 > 0:
+                    n_t = _scan_table_numba(pass_id, 1, q_len - 18, m6s_ind, m6s_t, m6s_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
+                    n_t = _scan_table_numba(pass_id, 2, q_len - 18, m6a_ind, m6a_t, m6a_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
+                if q_len - 21 > 0:
+                    n_t = _scan_table_numba(pass_id, 3, q_len - 21, m6b_ind, m6b_t, m6b_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
+            if use_3di:
+                if q_len - 12 > 0:
+                    n_t = _scan_table_numba(pass_id, 4, q_len - 12, d5_ind, d5_t, d5_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
+                if q_len - 15 > 0:
+                    n_t = _scan_table_numba(pass_id, 5, q_len - 15, d5s_ind, d5s_t, d5s_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
 
-        if use_3di and q_len >= 15:
-            for pos in range(q_len - 12):
-                if q_aa_w[pos] >= 20 or q_aa_w[pos + 3] >= 20 or q_aa_w[pos + 6] >= 20 or q_aa_w[pos + 9] >= 20 or q_aa_w[pos + 12] >= 20:
-                    continue
-                s0 = int(q_3d_w[pos]); s1 = int(q_3d_w[pos + 3]); s2 = int(q_3d_w[pos + 6]); s3 = int(q_3d_w[pos + 9]); s4 = int(q_3d_w[pos + 12])
-                q_aa_pos = pos // 3
-                k5 = (((s0 * 20 + s1) * 20 + s2) * 20 + s3) * 20 + s4
-                ls = d5_ind[k5]; le = d5_ind[k5 + 1]; df = le - ls
-                if 0 < df <= max_df:
-                    for idx in range(ls, le):
-                        tid = int(d5_t[idx]); tpos = int(d5_p[idx]); diag = q_aa_pos - tpos
-                        if seen[tid] != 0 and abs(diag - last_dg[tid]) <= 2: continue
-                        ts = t_offsets[tid]; te = t_offsets[tid + 1]
-                        u = _ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, t_aa_flat[ts:te], t_3di_flat[ts:te], t_bias_flat[ts:te] if has_tb else t_bias_flat, has_tb, te - ts, tpos, b62, m3di)
-                        if seen[tid] == 0:
-                            seen[tid] = 1; b1_sc[tid] = u; b1_dg[tid] = diag; last_dg[tid] = diag; touched[n_t] = tid; n_t += 1
-                        else:
-                            last_dg[tid] = diag; dd1 = abs(diag - b1_dg[tid])
-                            if dd1 <= 3:
-                                if u > b1_sc[tid]: b1_sc[tid] = u; b1_dg[tid] = diag
-                            elif dd1 <= 60:
-                                if u > b1_sc[tid]: b2_sc[tid] = b1_sc[tid]; b1_sc[tid] = u; b1_dg[tid] = diag
-                                elif u > b2_sc[tid]: b2_sc[tid] = u
-                            elif u > b1_sc[tid]: b1_sc[tid] = u; b1_dg[tid] = diag; b2_sc[tid] = 0.0
-                if pos + 15 < q_len and q_aa_w[pos + 15] < 20:
-                    s5 = int(q_3d_w[pos + 15])
-                    k5s = (((s0 * 20 + s1) * 20 + s3) * 20 + s4) * 20 + s5
-                    ls = d5s_ind[k5s]; le = d5s_ind[k5s + 1]; df = le - ls
-                    if 0 < df <= max_df:
-                        for idx in range(ls, le):
-                            tid = int(d5s_t[idx]); tpos = int(d5s_p[idx]); diag = q_aa_pos - tpos
-                            if seen[tid] != 0 and abs(diag - last_dg[tid]) <= 2: continue
-                            ts = t_offsets[tid]; te = t_offsets[tid + 1]
-                            u = _ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, t_aa_flat[ts:te], t_3di_flat[ts:te], t_bias_flat[ts:te] if has_tb else t_bias_flat, has_tb, te - ts, tpos, b62, m3di)
-                            if seen[tid] == 0:
-                                seen[tid] = 1; b1_sc[tid] = u; b1_dg[tid] = diag; last_dg[tid] = diag; touched[n_t] = tid; n_t += 1
-                            else:
-                                last_dg[tid] = diag; dd1 = abs(diag - b1_dg[tid])
-                                if dd1 <= 3:
-                                    if u > b1_sc[tid]: b1_sc[tid] = u; b1_dg[tid] = diag
-                                elif dd1 <= 60:
-                                    if u > b1_sc[tid]: b2_sc[tid] = b1_sc[tid]; b1_sc[tid] = u; b1_dg[tid] = diag
-                                    elif u > b2_sc[tid]: b2_sc[tid] = u
-                                elif u > b1_sc[tid]: b1_sc[tid] = u; b1_dg[tid] = diag; b2_sc[tid] = 0.0
-
-        nk = 0; mi = 0; mv = 0.0
-        for ti_i in range(n_t):
-            tid = touched[ti_i]
-            b2 = float(b2_sc[tid])
+        scores_t = np.zeros(n_t, dtype=np.float32)
+        for i in range(n_t):
+            tid = touched[i]; b2 = float(b2_sc[tid])
             sc = float(b1_sc[tid]) + 0.65 * (b2 * b2) / (b2 + 2.8)
-            if sc < min_u_score: continue
-            if nk < top_k_out:
-                cand_t[wi, nk] = tid; cand_s[wi, nk] = sc; nk += 1
-                if nk == top_k_out:
-                    mv = cand_s[wi, 0]; mi = 0
-                    for k in range(1, top_k_out):
-                        if cand_s[wi, k] < mv: mv = cand_s[wi, k]; mi = k
-            elif sc > mv:
-                cand_t[wi, mi] = tid; cand_s[wi, mi] = sc; mv = cand_s[wi, 0]; mi = 0
-                for k in range(1, top_k_out):
-                    if cand_s[wi, k] < mv: mv = cand_s[wi, k]; mi = k
+            scores_t[i] = sc if sc >= min_u_score else 0.0
+        kl = top_k_out if top_k_out < n_t else n_t
+        for k in range(kl):
+            best_s = 0.0; best_t = 2147483647; best_i = -1
+            for i in range(n_t):
+                sc = float(scores_t[i]); tid = int(touched[i])
+                if sc > best_s or (sc == best_s and sc > 0.0 and tid < best_t):
+                    best_s = sc; best_t = tid; best_i = i
+            if best_i < 0: break
+            cand_t[wi, k] = best_t; cand_s[wi, k] = best_s; scores_t[best_i] = 0.0
     return cand_t, cand_s
-
 
 _FAST_PREF_LIB = None
 _PREF_SO = Path(__file__).with_name("libparallax_fast.so")
@@ -294,24 +276,75 @@ if _PREF_SO.exists():
     try:
         _lib = ctypes.CDLL(str(_PREF_SO))
         if hasattr(_lib, "prefilter_unified_cpp"):
-            _lib.prefilter_unified_cpp.argtypes = [
-                ctypes.c_int32,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-                ctypes.c_float, ctypes.c_int32, ctypes.c_int32,
-                ctypes.c_void_p, ctypes.c_void_p,
-            ]
+            _lib.prefilter_unified_cpp.argtypes = (
+                [ctypes.c_int32] + [ctypes.c_void_p] * 33
+                + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_int32]
+                + [ctypes.c_void_p, ctypes.c_void_p]
+            )
             _lib.prefilter_unified_cpp.restype = None
             _FAST_PREF_LIB = _lib
     except OSError:
         _FAST_PREF_LIB = None
+
+_HAS_CUDA_PREF = False
+if _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_prefilter_unified"):
+    _CUDA_LIB.parallax_cuda_prefilter_unified.argtypes = (
+        [ctypes.c_int32] + [ctypes.c_void_p] * 31
+        + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+        + [ctypes.c_void_p] * 5
+    )
+    _CUDA_LIB.parallax_cuda_prefilter_unified.restype = ctypes.c_int
+    _HAS_CUDA_PREF = True
+
+
+def prefilter_unified_cuda(
+    win_q_idx, win_q_off, win_q_len,
+    q_gpu: dict, t_gpu: dict, csr_gpu: dict,
+    rvq_cb, b62, m3di,
+    n_targets: int, top_k_out: int, max_df: int, min_u_score: float,
+    use_aa: bool, use_3di: bool,
+):
+    W = int(win_q_idx.shape[0])
+    if W == 0 or n_targets == 0:
+        return np.full((W, top_k_out), -1, dtype=np.int32), np.zeros((W, top_k_out), dtype=np.float32)
+    _ensure_cuda_tables(rvq_cb, b62, m3di)
+    dev = q_gpu["q_aa"].device
+    wq_t = torch.from_numpy(np.ascontiguousarray(win_q_idx, dtype=np.int32)).to(dev, non_blocking=True)
+    wo_t = torch.from_numpy(np.ascontiguousarray(win_q_off, dtype=np.int32)).to(dev, non_blocking=True)
+    wl_t = torch.from_numpy(np.ascontiguousarray(win_q_len, dtype=np.int32)).to(dev, non_blocking=True)
+    a11_t = csr_gpu["aa2m11"]
+
+    # Direct-indexed 100% lossless per-CTA scratch (16 B/target/CTA), sized cleanly to available VRAM!
+    free_b, _ = torch.cuda.mem_get_info(dev)
+    max_ctas_mem = max(1, int(max(1, free_b // 4) // max(1, n_targets * 16)))
+    n_ctas = min(W, min(264, max_ctas_mem))
+    sc_b1 = torch.zeros((n_ctas, n_targets), dtype=torch.int64, device=dev)
+    sc_b2 = torch.zeros((n_ctas, n_targets), dtype=torch.int32, device=dev)
+    sc_tch = torch.empty((n_ctas, n_targets), dtype=torch.int32, device=dev)
+    out_t = torch.full((W, top_k_out), -1, dtype=torch.int32, device=dev)
+    out_s = torch.zeros((W, top_k_out), dtype=torch.float32, device=dev)
+
+    tb_ptr = t_gpu["t_bias"].data_ptr() if t_gpu.get("t_bias") is not None else 0
+    err = _CUDA_LIB.parallax_cuda_prefilter_unified(
+        W, wq_t.data_ptr(), wo_t.data_ptr(), wl_t.data_ptr(),
+        q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
+        q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
+        t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr,
+        a11_t.data_ptr(),
+        csr_gpu["m6_ind"].data_ptr(), csr_gpu["m6_t"].data_ptr(), csr_gpu["m6_p"].data_ptr(),
+        csr_gpu["m6s_ind"].data_ptr(), csr_gpu["m6s_t"].data_ptr(), csr_gpu["m6s_p"].data_ptr(),
+        csr_gpu["m6a_ind"].data_ptr(), csr_gpu["m6a_t"].data_ptr(), csr_gpu["m6a_p"].data_ptr(),
+        csr_gpu["m6b_ind"].data_ptr(), csr_gpu["m6b_t"].data_ptr(), csr_gpu["m6b_p"].data_ptr(),
+        csr_gpu["d5_ind"].data_ptr(), csr_gpu["d5_t"].data_ptr(), csr_gpu["d5_p"].data_ptr(),
+        csr_gpu["d5s_ind"].data_ptr(), csr_gpu["d5s_t"].data_ptr(), csr_gpu["d5s_p"].data_ptr(),
+        int(n_targets), int(top_k_out), int(max_df), float(min_u_score),
+        1 if use_aa else 0, 1 if use_3di else 0, int(n_ctas),
+        sc_b1.data_ptr(), sc_b2.data_ptr(), sc_tch.data_ptr(),
+        out_t.data_ptr(), out_s.data_ptr(),
+    )
+    if err != 0:
+        raise RuntimeError(f"parallax_cuda_prefilter_unified failed with cudaError_t={err}")
+    return out_t.cpu().numpy(), out_s.cpu().numpy()
 
 
 def prefilter_unified_fast(
@@ -319,7 +352,7 @@ def prefilter_unified_fast(
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_bias_flat,
     b62, m3di, aa2m11,
-    m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p,
+    m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
     d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
     n_targets: int, top_k_out: int, max_df: int, min_u_score: float,
     use_aa: bool, use_3di: bool,
@@ -344,6 +377,8 @@ def prefilter_unified_fast(
         a11 = np.ascontiguousarray(aa2m11, dtype=np.uint8)
         m6i = np.ascontiguousarray(m6_ind, dtype=np.int64); m6t = np.ascontiguousarray(m6_t, dtype=np.uint32); m6p = np.ascontiguousarray(m6_p, dtype=np.uint16)
         m6si = np.ascontiguousarray(m6s_ind, dtype=np.int64); m6st = np.ascontiguousarray(m6s_t, dtype=np.uint32); m6sp = np.ascontiguousarray(m6s_p, dtype=np.uint16)
+        m6ai = np.ascontiguousarray(m6a_ind, dtype=np.int64); m6at = np.ascontiguousarray(m6a_t, dtype=np.uint32); m6ap = np.ascontiguousarray(m6a_p, dtype=np.uint16)
+        m6bi = np.ascontiguousarray(m6b_ind, dtype=np.int64); m6bt = np.ascontiguousarray(m6b_t, dtype=np.uint32); m6bp = np.ascontiguousarray(m6b_p, dtype=np.uint16)
         d5i = np.ascontiguousarray(d5_ind, dtype=np.int64); d5t = np.ascontiguousarray(d5_t, dtype=np.uint32); d5p = np.ascontiguousarray(d5_p, dtype=np.uint16)
         d5si = np.ascontiguousarray(d5s_ind, dtype=np.int64); d5st = np.ascontiguousarray(d5s_t, dtype=np.uint32); d5sp = np.ascontiguousarray(d5s_p, dtype=np.uint16)
         cand_t = np.full((W, top_k_out), -1, dtype=np.int32)
@@ -355,6 +390,8 @@ def prefilter_unified_fast(
             b2.ctypes.data, m3.ctypes.data, a11.ctypes.data,
             m6i.ctypes.data, m6t.ctypes.data, m6p.ctypes.data,
             m6si.ctypes.data, m6st.ctypes.data, m6sp.ctypes.data,
+            m6ai.ctypes.data, m6at.ctypes.data, m6ap.ctypes.data,
+            m6bi.ctypes.data, m6bt.ctypes.data, m6bp.ctypes.data,
             d5i.ctypes.data, d5t.ctypes.data, d5p.ctypes.data,
             d5si.ctypes.data, d5st.ctypes.data, d5sp.ctypes.data,
             int(n_targets), int(top_k_out), int(max_df), float(min_u_score),
@@ -366,6 +403,7 @@ def prefilter_unified_fast(
     return prefilter_unified_numba(
         win_q_idx, win_q_off, win_q_len, q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, tb_arr, b62, m3di, aa2m11,
-        m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
+        m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
+        d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
         n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
     )

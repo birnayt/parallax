@@ -1,9 +1,10 @@
-"""PARALLAX v0.5 Unified Public Engine: `index()`, `search()`, `calibrate_alp()`.
+"""PARALLAX v0.6 Unified Public Engine: `index()`, `search()`, `calibrate_alp()`.
 One continuous, zero-tuning-knob pipeline across all database sizes and query lengths:
-  - Unified 6-M11 + 5-3Di uniform 1-hit sparse prefilter + always-on dense embedding retrieval
+  - Unified 4-shape spaced 6-M11 + 2-shape 5-3Di 1-hit sparse prefilter (CUDA GPU / C++ OpenMP / Numba)
+  - Always-on per-window dense embedding retrieval (computed in a single neural forward pass)
   - Uniform window tiling (w_size=1050, w_step=525) with identical budgets across all lengths
-  - Native 2-strand codon-stride-1 frameshift DP (CUDA / AVX-512 / AVX2 / OpenMP / Numba)
-  - Robust Gumbel-IQR EVD calibration (no post-hoc tail trimming) + continuous ungated 3-layer E-values
+  - Native 2-strand codon-stride-1 frameshift DP & 3-state Gotoh traceback (CUDA / AVX-512 / AVX2 / OpenMP / Numba)
+  - Exact two-distribution E-values: pairwise Q vs rev(T) MLE median + robust forward Gumbel-IQR
 """
 
 from __future__ import annotations
@@ -12,7 +13,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import tarfile
 import time
 import urllib.request
@@ -32,6 +32,8 @@ from .prefilter import (
     build_m11_6mer_csr,
     build_5mer_3di_csr_numba,
     prefilter_unified_fast,
+    prefilter_unified_cuda,
+    _HAS_CUDA_PREF,
 )
 from .dp import (
     compute_3di_comp_bias_cpu,
@@ -53,13 +55,13 @@ from .evalue import (
     score_survivors_batch_numba,
 )
 
-# Verified GitHub Releases pretrained model archive (MIT-licensed, v0.5.0 Gumbel-IQR calibration)
-DEFAULT_MODEL_NAME = "parallax_esm35m_v05"
+# Verified GitHub Releases pretrained model archive (MIT-licensed, v0.6.0 two-distribution calibration)
+DEFAULT_MODEL_NAME = "parallax_esm35m_v06"
 DEFAULT_MODEL_URL = (
-    "https://github.com/openevidence/parallax/releases/download/v0.5.0/"
-    "parallax_esm35m_v0.5.0.tar.gz"
+    "https://github.com/openevidence/parallax/releases/download/v0.6.0/"
+    "parallax_esm35m_v0.6.0.tar.gz"
 )
-DEFAULT_MODEL_SHA256 = "a78fc272a36e696f393a70c40e4373366858549e84e0132a780d5a0128f1de6a"
+DEFAULT_MODEL_SHA256 = "051c7a3516b6172bac27cf8e360da3edd2813ee346db30396f45a17a56506295"
 
 # Fixed algorithmic constants (audited openly in README.md)
 WINDOW_SIZE_NT = 1050
@@ -190,8 +192,8 @@ class ParallaxModels:
             self.cal_evo = EValueCalibrator.from_dict(ad["evo"])
             self.cal_joint = EValueCalibrator.from_dict(ad["joint"])
         else:
-            self.cal_evo = EValueCalibrator(lam0=0.89, K0=0.18, fs_pen=4.2, h_entropy=BLOSUM62_REL_ENTROPY_NATS)
-            self.cal_joint = EValueCalibrator(lam0=0.52, K0=0.0001, fs_pen=4.2, h_entropy=JOINT_REL_ENTROPY_NATS)
+            self.cal_evo = EValueCalibrator(lam0=0.8610, K0=0.07827, fs_pen=4.2, h_entropy=BLOSUM62_REL_ENTROPY_NATS, lam_rev=0.830, K_rev=0.0698)
+            self.cal_joint = EValueCalibrator(lam0=0.4407, K0=0.000034, fs_pen=4.2, h_entropy=JOINT_REL_ENTROPY_NATS, lam_rev=0.950, K_rev=0.0191)
 
 
 class ParallaxIndex:
@@ -208,30 +210,24 @@ class ParallaxIndex:
         tb_p = self.index_dir / "t_bias.npy"
         self.t_bias = np.load(tb_p) if tb_p.exists() else np.empty(0, dtype=np.uint8)
 
-        # Target empirical 3Di background for continuous Product-MGF calibration
         c3 = np.bincount(self.t_3di[self.t_3di < 20], minlength=20).astype(np.float64)
         self.bg3_f64 = (c3 + 1.0) / float(np.sum(c3) + 20.0)
 
-        # Always-on centered pooled target embeddings for dense fold retrieval across ALL DB sizes
         self.t_emb_mean = np.load(self.index_dir / "t_emb_mean.npy")
         self.t_emb_c = np.load(self.index_dir / "t_emb_c.npy")
 
-        # Unified 6-M11 (111111 + 1101111) + 5-3Di (11111 + 110111) CSR seed tables
-        self.m6_ind = np.load(self.index_dir / "m6_ind.npy")
-        self.m6_t = np.load(self.index_dir / "m6_t.npy")
-        self.m6_p = np.load(self.index_dir / "m6_p.npy")
-        self.m6s_ind = np.load(self.index_dir / "m6s_ind.npy")
-        self.m6s_t = np.load(self.index_dir / "m6s_t.npy")
-        self.m6s_p = np.load(self.index_dir / "m6s_p.npy")
-        self.d5_ind = np.load(self.index_dir / "d5_ind.npy")
-        self.d5_t = np.load(self.index_dir / "d5_t.npy")
-        self.d5_p = np.load(self.index_dir / "d5_p.npy")
-        self.d5s_ind = np.load(self.index_dir / "d5s_ind.npy")
-        self.d5s_t = np.load(self.index_dir / "d5s_t.npy")
-        self.d5s_p = np.load(self.index_dir / "d5s_p.npy")
+        # Unified 4-shape 6-M11 + 2-shape 5-3Di CSR seed tables
+        self.m6_ind = np.load(self.index_dir / "m6_ind.npy"); self.m6_t = np.load(self.index_dir / "m6_t.npy"); self.m6_p = np.load(self.index_dir / "m6_p.npy")
+        self.m6s_ind = np.load(self.index_dir / "m6s_ind.npy"); self.m6s_t = np.load(self.index_dir / "m6s_t.npy"); self.m6s_p = np.load(self.index_dir / "m6s_p.npy")
+        self.m6a_ind = np.load(self.index_dir / "m6a_ind.npy"); self.m6a_t = np.load(self.index_dir / "m6a_t.npy"); self.m6a_p = np.load(self.index_dir / "m6a_p.npy")
+        self.m6b_ind = np.load(self.index_dir / "m6b_ind.npy"); self.m6b_t = np.load(self.index_dir / "m6b_t.npy"); self.m6b_p = np.load(self.index_dir / "m6b_p.npy")
+        self.d5_ind = np.load(self.index_dir / "d5_ind.npy"); self.d5_t = np.load(self.index_dir / "d5_t.npy"); self.d5_p = np.load(self.index_dir / "d5_p.npy")
+        self.d5s_ind = np.load(self.index_dir / "d5s_ind.npy"); self.d5s_t = np.load(self.index_dir / "d5s_t.npy"); self.d5s_p = np.load(self.index_dir / "d5s_p.npy")
 
         self._gpu_dp = None
         self._gpu_emb = None
+        self._gpu_csr = None
+        self._gpu_csr_tried = False
 
     def get_dp_gpu(self, device: str = "cuda"):
         if self._gpu_dp is None:
@@ -248,6 +244,33 @@ class ParallaxIndex:
         if self._gpu_emb is None:
             self._gpu_emb = torch.from_numpy(self.t_emb_c.astype(np.float32)).to(device=device, dtype=torch.bfloat16)
         return self._gpu_emb
+
+    def get_csr_gpu(self, device: str = "cuda"):
+        """Upload CSR seed tables to GPU HBM when free VRAM comfortably exceeds table footprint."""
+        if self._gpu_csr is not None:
+            return self._gpu_csr
+        if self._gpu_csr_tried or not _HAS_CUDA_PREF:
+            return None
+        self._gpu_csr_tried = True
+        arrs = (
+            self.m6_ind, self.m6_t, self.m6_p, self.m6s_ind, self.m6s_t, self.m6s_p,
+            self.m6a_ind, self.m6a_t, self.m6a_p, self.m6b_ind, self.m6b_t, self.m6b_p,
+            self.d5_ind, self.d5_t, self.d5_p, self.d5s_ind, self.d5s_t, self.d5s_p,
+        )
+        need_bytes = sum(a.nbytes for a in arrs)
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        if free_bytes < need_bytes + 3 * (1 << 30):
+            return None
+        self._gpu_csr = {
+            "aa2m11": torch.from_numpy(AA2M11).to(device),
+            "m6_ind": torch.from_numpy(self.m6_ind).to(device), "m6_t": torch.from_numpy(self.m6_t.view(np.int32)).to(device), "m6_p": torch.from_numpy(self.m6_p.view(np.int16)).to(device),
+            "m6s_ind": torch.from_numpy(self.m6s_ind).to(device), "m6s_t": torch.from_numpy(self.m6s_t.view(np.int32)).to(device), "m6s_p": torch.from_numpy(self.m6s_p.view(np.int16)).to(device),
+            "m6a_ind": torch.from_numpy(self.m6a_ind).to(device), "m6a_t": torch.from_numpy(self.m6a_t.view(np.int32)).to(device), "m6a_p": torch.from_numpy(self.m6a_p.view(np.int16)).to(device),
+            "m6b_ind": torch.from_numpy(self.m6b_ind).to(device), "m6b_t": torch.from_numpy(self.m6b_t.view(np.int32)).to(device), "m6b_p": torch.from_numpy(self.m6b_p.view(np.int16)).to(device),
+            "d5_ind": torch.from_numpy(self.d5_ind).to(device), "d5_t": torch.from_numpy(self.d5_t.view(np.int32)).to(device), "d5_p": torch.from_numpy(self.d5_p.view(np.int16)).to(device),
+            "d5s_ind": torch.from_numpy(self.d5s_ind).to(device), "d5s_t": torch.from_numpy(self.d5s_t.view(np.int32)).to(device), "d5s_p": torch.from_numpy(self.d5s_p.view(np.int16)).to(device),
+        }
+        return self._gpu_csr
 
 
 def index(
@@ -316,25 +339,25 @@ def index(
     t_emb_c = emb_c.astype(np.float16)
 
     eff_stride = max(1, int(seed_stride))
-    m6_ind, m6_t, m6_p = build_m11_6mer_csr(t_offsets, t_aa, AA2M11, stride=eff_stride, spaced=False)
-    m6s_ind, m6s_t, m6s_p = build_m11_6mer_csr(t_offsets, t_aa, AA2M11, stride=eff_stride, spaced=True)
+    m6_ind, m6_t, m6_p = build_m11_6mer_csr(t_offsets, t_aa, AA2M11, stride=eff_stride, pattern=0)
+    m6s_ind, m6s_t, m6s_p = build_m11_6mer_csr(t_offsets, t_aa, AA2M11, stride=eff_stride, pattern=1)
+    m6a_ind, m6a_t, m6a_p = build_m11_6mer_csr(t_offsets, t_aa, AA2M11, stride=eff_stride, pattern=2)
+    m6b_ind, m6b_t, m6b_p = build_m11_6mer_csr(t_offsets, t_aa, AA2M11, stride=eff_stride, pattern=3)
     d5_ind, d5_t, d5_p = build_5mer_3di_csr_numba(t_offsets, t_3di, stride=eff_stride, spaced=False)
     d5s_ind, d5s_t, d5s_p = build_5mer_3di_csr_numba(t_offsets, t_3di, stride=eff_stride, spaced=True)
 
-    np.save(out_dir / "t_offsets.npy", t_offsets)
-    np.save(out_dir / "t_aa.npy", t_aa)
-    np.save(out_dir / "t_3di.npy", t_3di)
-    np.save(out_dir / "t_rvq.npy", t_rvq)
-    np.save(out_dir / "t_bias.npy", t_bias)
-    np.save(out_dir / "t_emb_mean.npy", emb_mean)
-    np.save(out_dir / "t_emb_c.npy", t_emb_c)
+    np.save(out_dir / "t_offsets.npy", t_offsets); np.save(out_dir / "t_aa.npy", t_aa)
+    np.save(out_dir / "t_3di.npy", t_3di); np.save(out_dir / "t_rvq.npy", t_rvq); np.save(out_dir / "t_bias.npy", t_bias)
+    np.save(out_dir / "t_emb_mean.npy", emb_mean); np.save(out_dir / "t_emb_c.npy", t_emb_c)
     np.save(out_dir / "m6_ind.npy", m6_ind); np.save(out_dir / "m6_t.npy", m6_t); np.save(out_dir / "m6_p.npy", m6_p)
     np.save(out_dir / "m6s_ind.npy", m6s_ind); np.save(out_dir / "m6s_t.npy", m6s_t); np.save(out_dir / "m6s_p.npy", m6s_p)
+    np.save(out_dir / "m6a_ind.npy", m6a_ind); np.save(out_dir / "m6a_t.npy", m6a_t); np.save(out_dir / "m6a_p.npy", m6a_p)
+    np.save(out_dir / "m6b_ind.npy", m6b_ind); np.save(out_dir / "m6b_t.npy", m6b_t); np.save(out_dir / "m6b_p.npy", m6b_p)
     np.save(out_dir / "d5_ind.npy", d5_ind); np.save(out_dir / "d5_t.npy", d5_t); np.save(out_dir / "d5_p.npy", d5_p)
     np.save(out_dir / "d5s_ind.npy", d5s_ind); np.save(out_dir / "d5s_t.npy", d5s_t); np.save(out_dir / "d5s_p.npy", d5s_p)
 
     meta = {
-        "format_version": 5,
+        "format_version": 6,
         "n_targets": Nt, "total_aa": total_aa, "seed_stride": eff_stride,
         "build_s": round(time.perf_counter() - t0, 2),
     }
@@ -351,7 +374,7 @@ def _encode_queries(
     w_size: int = WINDOW_SIZE_NT,
     w_step: int = WINDOW_STEP_NT,
 ):
-    """Uniformly translate and encode ALL 6 reading frames across uniform sliding windows (zero length cliffs)."""
+    """Single-pass translation + neural encoding of ALL 6 reading frames and per-window pooled embeddings."""
     Nq = len(recs)
     q_nt_lens = np.zeros(Nq, dtype=np.int32)
     s_aa_list = []
@@ -368,18 +391,20 @@ def _encode_queries(
     for si, a in enumerate(s_aa_list):
         if len(a) > 0: q_aa_flat[s_offsets[si] : s_offsets[si + 1]] = a
 
-    # Uniform window tiling for ALL query lengths (no 1250/1500 regime switches!)
     win_q_idx, win_q_off, win_q_len = [], [], []
+    strand_wins: list[list[tuple[int, int, int]]] = [[] for _ in range(S)]
     for si in range(S):
         L = int(s_lens[si])
         if L < 9: continue
         if L <= w_size:
-            win_q_idx.append(si); win_q_off.append(0); win_q_len.append(L)
+            wi = len(win_q_idx); win_q_idx.append(si); win_q_off.append(0); win_q_len.append(L)
+            strand_wins[si].append((wi, 0, L))
         else:
             for off in range(0, L, w_step):
                 wl = min(w_size, L - off)
                 if wl >= 9:
-                    win_q_idx.append(si); win_q_off.append(off); win_q_len.append(wl)
+                    wi = len(win_q_idx); win_q_idx.append(si); win_q_off.append(off); win_q_len.append(wl)
+                    strand_wins[si].append((wi, off, off + wl))
                 if off + wl >= L: break
 
     W = len(win_q_idx)
@@ -389,8 +414,8 @@ def _encode_queries(
     win_valid = np.zeros((W, 3), dtype=bool) if need_pooled else None
 
     if need_3di:
-        # Encode ALL 3 reading frames of every strand uniformly (zero stop-count heuristic!)
-        frame_aas, frame_meta = [], []
+        # Single forward pass: computes residue-level 3Di/conf AND per-window pooled embeddings together!
+        frame_aas, frame_meta, sub_spans = [], [], []
         for si in range(S):
             a = s_aa_list[si]
             if len(a) < 9: continue
@@ -398,27 +423,28 @@ def _encode_queries(
                 fa = a[ph::3]
                 if len(fa) >= 3:
                     frame_aas.append(fa); frame_meta.append((si, ph))
+                    if need_pooled and W > 0:
+                        sp_list = []
+                        for wi, w0, w1 in strand_wins[si]:
+                            # Exact AA coordinate slice in frame ph covering nucleotide window [w0, w1)
+                            a0 = max(0, (w0 - ph + 2) // 3)
+                            a1 = max(a0, (w1 - ph + 2) // 3)
+                            if a1 > a0:
+                                sp_list.append((wi * 3 + ph, a0, min(len(fa), a1)))
+                        sub_spans.append(sp_list)
         if frame_aas:
-            s3_1, _, cf_l, _, _ = models.runner.encode_aa_list(frame_aas, need_pssm=False, need_pooled=False)
+            if need_pooled and W > 0:
+                s3_1, _, cf_l, _, (_, sub_pl, sub_ok) = models.runner.encode_aa_list(
+                    frame_aas, need_pssm=False, need_pooled=False, sub_spans=sub_spans, n_sub_out=W * 3,
+                )
+                win_pooled = sub_pl.reshape(W, 3, models.runner.hidden_size)
+                win_valid = sub_ok.reshape(W, 3)
+            else:
+                s3_1, _, cf_l, _, _ = models.runner.encode_aa_list(frame_aas, need_pssm=False, need_pooled=False)
             for idx_f, (si, ph) in enumerate(frame_meta):
                 off0 = int(s_offsets[si]) + ph; n_f = len(s3_1[idx_f])
                 q_3di_flat[off0 : off0 + 3 * n_f : 3] = s3_1[idx_f]
                 q_conf_flat[off0 : off0 + 3 * n_f : 3] = cf_l[idx_f]
-
-        # Per-window pooled embeddings for uniform dense retrieval across ALL query lengths!
-        if need_pooled and W > 0:
-            w_aas, w_meta = [], []
-            for wi in range(W):
-                si = win_q_idx[wi]; off = win_q_off[wi]; wl = win_q_len[wi]
-                sub = s_aa_list[si][off : off + wl]
-                for ph in range(3):
-                    fa = sub[ph::3]
-                    if len(fa) >= 3:
-                        w_aas.append(fa); w_meta.append((wi, ph))
-            if w_aas:
-                _, _, _, _, pl_w = models.runner.encode_aa_list(w_aas, need_pssm=False, need_pooled=True)
-                for idx_f, (wi, ph) in enumerate(w_meta):
-                    win_pooled[wi, ph] = pl_w[idx_f]; win_valid[wi, ph] = True
 
     return {
         "q_nt_lens": q_nt_lens, "s_lens": s_lens, "s_offsets": s_offsets,
@@ -439,11 +465,11 @@ def calibrate_alp(
     ge: float = 0.55,
     fs_pen: float = 4.2,
     stop_pen: float = -1.8,
+    k_samp: int = 100,
 ) -> tuple[EValueCalibrator, EValueCalibrator]:
-    """Robust Gumbel Interquartile Range (Q25/Q50/Q75) dual-channel EVD calibration.
-    Takes the first 600 forward proteins from `protein_fasta` (truncated to <= 220 AA, keeping
-    sequences >= 50 AA / 150 nt), scores them against 100 random forward database targets (with
-    Layer-3 reversed-target subtraction), and fits Gumbel IQR parameters without post-hoc tail trimming.
+    """Two-distribution dual-channel EVD calibration (no post-hoc tail trimming):
+      1. Fits exact pairwise Q vs rev(T) untrimmed Gumbel MLE for unbiased Layer-3 null medians (lam_rev, K_rev).
+      2. Fits forward-vs-forward post-Layer-3 maxima via robust Gumbel IQR (Q25/Q50/Q75) across k_samp=100 targets over all validation proteins (>= 50 AA, truncated to <= 220 AA).
     """
     rng = np.random.default_rng(4242)
     aa2cods = [[] for _ in range(20)]
@@ -453,11 +479,9 @@ def calibrate_alp(
         if aa < 20:
             aa2cods[aa].append(bases[(c64 >> 4) & 3] + bases[(c64 >> 2) & 3] + bases[c64 & 3])
 
-    val_prots = read_sequences(protein_fasta)[:600]
+    val_prots = read_sequences(protein_fasta)
     syn_recs = []
     for i, (_, pseq) in enumerate(val_prots):
-        # Forward real proteins (truncated to 220 AA, >= 50 AA) preserving N->C 3Di chirality
-        # for robust Gumbel IQR forward-vs-forward calibration (no post-hoc tail trimming)
         ps = pseq[:220]
         dna = "".join(
             aa2cods[AA_ALPHABET.index(ch)][int(rng.integers(len(aa2cods[AA_ALPHABET.index(ch)])))]
@@ -471,7 +495,7 @@ def calibrate_alp(
     q_alpha = (w_3di_max * qdata["q_conf_flat"]).astype(np.float32)
     q_bias = compute_3di_comp_bias_cpu(qdata["s_offsets"], qdata["q_aa_flat"], qdata["q_3di_flat"], MAT3DI_NATS, scale=0.95)
 
-    K_samp = min(100, idx.n_targets)
+    K_samp = min(int(k_samp), idx.n_targets)
     t_sub = rng.choice(idx.n_targets, size=K_samp, replace=False).astype(np.int32)
     db_sub_aa = int(np.sum(idx.t_offsets[t_sub + 1] - idx.t_offsets[t_sub]))
 
@@ -508,18 +532,16 @@ def calibrate_alp(
     sj_2d = np.maximum(sj.reshape(Nq, 2, K_samp)[:, 0], sj.reshape(Nq, 2, K_samp)[:, 1])
     rj_2d = np.maximum(rj.reshape(Nq, 2, K_samp)[:, 0], rj.reshape(Nq, 2, K_samp)[:, 1])
 
-    # Robust forward-vs-forward post-Layer-3 Gumbel IQR fixed point (no post-hoc tail trimming)
+    # 1. Exact untrimmed pairwise Q vs rev(T) MLE -> exact 50th-percentile Layer-3 medians!
     cal_evo = EValueCalibrator(lam0=0.85, K0=0.10, fs_pen=fs_pen, h_entropy=BLOSUM62_REL_ENTROPY_NATS)
-    cal_evo.fit_from_null_scores(se_2d.max(axis=1), q_nt_lens, db_sub_aa, K_samp, False)
-    for _ in range(3):
-        mu_e = np.array([[cal_evo.expected_null_median(q_nt_lens[i], t_lens_sub[j], False) for j in range(K_samp)] for i in range(Nq)], dtype=np.float64)
-        cal_evo.fit_from_null_scores(np.maximum(0.0, se_2d - np.maximum(0.0, re_2d - mu_e)).max(axis=1), q_nt_lens, db_sub_aa, K_samp, False)
+    cal_evo.fit_rev_pairwise_mle(re_2d, q_nt_lens, t_lens_sub, False)
+    mu_e = np.array([[cal_evo.expected_null_median(q_nt_lens[i], t_lens_sub[j], False) for j in range(K_samp)] for i in range(Nq)], dtype=np.float64)
+    cal_evo.fit_from_null_scores(np.maximum(0.0, se_2d - np.maximum(0.0, re_2d - mu_e)).max(axis=1), q_nt_lens, db_sub_aa, K_samp, False)
 
-    cal_jnt = EValueCalibrator(lam0=0.50, K0=0.001, fs_pen=fs_pen, h_entropy=JOINT_REL_ENTROPY_NATS)
-    cal_jnt.fit_from_null_scores(sj_2d.max(axis=1), q_nt_lens, db_sub_aa, K_samp, False)
-    for _ in range(3):
-        mu_j = np.array([[cal_jnt.expected_null_median(q_nt_lens[i], t_lens_sub[j], False) for j in range(K_samp)] for i in range(Nq)], dtype=np.float64)
-        cal_jnt.fit_from_null_scores(np.maximum(0.0, sj_2d - np.maximum(0.0, rj_2d - mu_j)).max(axis=1), q_nt_lens, db_sub_aa, K_samp, False)
+    cal_jnt = EValueCalibrator(lam0=0.55, K0=0.001, fs_pen=fs_pen, h_entropy=JOINT_REL_ENTROPY_NATS)
+    cal_jnt.fit_rev_pairwise_mle(rj_2d, q_nt_lens, t_lens_sub, False)
+    mu_j = np.array([[cal_jnt.expected_null_median(q_nt_lens[i], t_lens_sub[j], False) for j in range(K_samp)] for i in range(Nq)], dtype=np.float64)
+    cal_jnt.fit_from_null_scores(np.maximum(0.0, sj_2d - np.maximum(0.0, rj_2d - mu_j)).max(axis=1), q_nt_lens, db_sub_aa, K_samp, False)
 
     models.cal_evo = cal_evo
     models.cal_joint = cal_jnt
@@ -557,7 +579,7 @@ def search(
         if out_tsv: Path(out_tsv).write_text("")
         return ([], {"n_queries": Nq, "n_hits_out": 0, "t_total_s": 0.0}) if return_stats else []
 
-    # 1. Encode ALL query windows (3Di + pooled embeddings ALWAYS ON for every DB size & query length!)
+    # 1. Single-pass encoding of ALL query frames + per-window pooled embeddings!
     t0 = time.perf_counter()
     do_dense = bool(use_joint_channel and (idx.t_emb_c.shape[0] == idx.n_targets))
     qdata = _encode_queries(recs, models, need_3di=use_joint_channel, need_pooled=do_dense)
@@ -566,22 +588,41 @@ def search(
     q_bias = compute_3di_comp_bias_cpu(qdata["s_offsets"], qdata["q_aa_flat"], qdata["q_3di_flat"], MAT3DI_NATS, scale=0.95) if use_joint_channel else np.zeros(len(qdata["q_aa_flat"]), dtype=np.float32)
     t_encode = time.perf_counter() - t0
 
-    # 2. Unified sparse 1-hit prefilter + always-on dense pooled-embedding retrieval!
+    # 2. Unified sparse 1-hit prefilter (GPU HBM3 when available, else C++ OpenMP/Numba) + always-on dense retrieval!
     t0 = time.perf_counter()
-    win_q_idx = qdata["win_q_idx"]
-    win_q_off = qdata["win_q_off"]
-    win_q_len = qdata["win_q_len"]
+    win_q_idx = qdata["win_q_idx"]; win_q_off = qdata["win_q_off"]; win_q_len = qdata["win_q_len"]
     W = len(win_q_idx)
 
-    cand_t, _ = prefilter_unified_fast(
-        win_q_idx, win_q_off, win_q_len,
-        qdata["s_offsets"], qdata["q_aa_flat"], qdata["q_3di_flat"], q_alpha_joint, q_bias,
-        idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_bias,
-        BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
-        idx.m6_ind, idx.m6_t, idx.m6_p, idx.m6s_ind, idx.m6s_t, idx.m6s_p,
-        idx.d5_ind, idx.d5_t, idx.d5_p, idx.d5s_ind, idx.d5s_t, idx.d5s_p,
-        idx.n_targets, SPARSE_TOP_K, MAX_POSTING_DF, MIN_UNGAPPED_SCORE, True, use_joint_channel,
-    )
+    use_cuda_dp = (str(models.device).startswith("cuda") and _CUDA_LIB is not None and W > 0)
+    q_gpu = None; t_gpu = None
+    if use_cuda_dp:
+        t_gpu = idx.get_dp_gpu(models.device)
+        q_gpu = {
+            "s_offsets": torch.from_numpy(qdata["s_offsets"]).to(models.device),
+            "q_aa": torch.from_numpy(qdata["q_aa_flat"]).to(models.device),
+            "q_3di": torch.from_numpy(qdata["q_3di_flat"]).to(models.device),
+            "q_alpha": torch.from_numpy(q_alpha_joint).to(models.device),
+            "q_bias": torch.from_numpy(q_bias).to(models.device),
+        }
+
+    csr_gpu = idx.get_csr_gpu(models.device) if use_cuda_dp else None
+    if csr_gpu is not None:
+        cand_t, _ = prefilter_unified_cuda(
+            win_q_idx, win_q_off, win_q_len, q_gpu, t_gpu, csr_gpu,
+            models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+            idx.n_targets, SPARSE_TOP_K, MAX_POSTING_DF, MIN_UNGAPPED_SCORE, True, use_joint_channel,
+        )
+    else:
+        cand_t, _ = prefilter_unified_fast(
+            win_q_idx, win_q_off, win_q_len,
+            qdata["s_offsets"], qdata["q_aa_flat"], qdata["q_3di_flat"], q_alpha_joint, q_bias,
+            idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_bias,
+            BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
+            idx.m6_ind, idx.m6_t, idx.m6_p, idx.m6s_ind, idx.m6s_t, idx.m6s_p,
+            idx.m6a_ind, idx.m6a_t, idx.m6a_p, idx.m6b_ind, idx.m6b_t, idx.m6b_p,
+            idx.d5_ind, idx.d5_t, idx.d5_p, idx.d5s_ind, idx.d5s_t, idx.d5s_p,
+            idx.n_targets, SPARSE_TOP_K, MAX_POSTING_DF, MIN_UNGAPPED_SCORE, True, use_joint_channel,
+        )
 
     valid_m = cand_t >= 0
     w_ids, _ = np.nonzero(valid_m)
@@ -590,11 +631,9 @@ def search(
     pair_off = win_q_off[w_ids].astype(np.int32)
     pair_len = win_q_len[w_ids].astype(np.int32)
 
-    # Always-on chunked dense pooled-embedding retrieval (identical across all DB sizes & query lengths!)
     if do_dense and W > 0:
         d_k = min(DENSE_TOP_K, idx.n_targets)
-        wp = qdata["win_pooled"]
-        wv = qdata["win_valid"]
+        wp = qdata["win_pooled"]; wv = qdata["win_valid"]
         use_gpu_gemm = str(models.device).startswith("cuda")
         t_emb_m = idx.get_emb_gpu(models.device) if use_gpu_gemm else torch.from_numpy(idx.t_emb_c.astype(np.float32))
         q_mean = idx.t_emb_mean.reshape(1, -1)
@@ -602,8 +641,7 @@ def search(
         chunk_w = 256 if use_gpu_gemm else 64
         with torch.no_grad():
             for wst in range(0, W, chunk_w):
-                wen = min(W, wst + chunk_w)
-                cw = wen - wst
+                wen = min(W, wst + chunk_w); cw = wen - wst
                 qc = wp[wst:wen].reshape(cw * 3, -1) - q_mean
                 qc /= np.maximum(np.linalg.norm(qc, axis=-1, keepdims=True), 1e-6)
                 qt = torch.from_numpy(qc).to(device=models.device if use_gpu_gemm else "cpu", dtype=t_emb_m.dtype)
@@ -622,28 +660,17 @@ def search(
             pair_off = np.concatenate([pair_off, np.concatenate(d_po)])
             pair_len = np.concatenate([pair_len, np.concatenate(d_pl)])
 
-    # Deduplicate (strand_idx, win_off, target_idx) cleanly
     if len(pair_q) > 0:
         order = np.lexsort((pair_t, pair_off, pair_q))
         pq_s, po_s, pt_s, pl_s = pair_q[order], pair_off[order], pair_t[order], pair_len[order]
-        keep = np.empty(len(pq_s), dtype=bool)
-        keep[0] = True
+        keep = np.empty(len(pq_s), dtype=bool); keep[0] = True
         keep[1:] = (pq_s[1:] != pq_s[:-1]) | (po_s[1:] != po_s[:-1]) | (pt_s[1:] != pt_s[:-1])
         pair_q, pair_t, pair_off, pair_len = pq_s[keep], pt_s[keep], po_s[keep], pl_s[keep]
     t_prefilter = time.perf_counter() - t0
 
     # 3. Native 3-Phase Frameshift DP
     t0 = time.perf_counter()
-    use_cuda_dp = (str(models.device).startswith("cuda") and _CUDA_LIB is not None and len(pair_q) > 0)
-    if use_cuda_dp:
-        t_gpu = idx.get_dp_gpu(models.device)
-        q_gpu = {
-            "s_offsets": torch.from_numpy(qdata["s_offsets"]).to(models.device),
-            "q_aa": torch.from_numpy(qdata["q_aa_flat"]).to(models.device),
-            "q_3di": torch.from_numpy(qdata["q_3di_flat"]).to(models.device),
-            "q_alpha": torch.from_numpy(q_alpha_joint).to(models.device),
-            "q_bias": torch.from_numpy(q_bias).to(models.device),
-        }
+    if use_cuda_dp and len(pair_q) > 0:
         sc_evo, sc_jnt = fsw3_dual_score_batch_cuda(
             pair_q, pair_t, pair_off, pair_len, q_gpu, t_gpu,
             models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs, stop_pen, False, use_joint_channel,
@@ -657,7 +684,7 @@ def search(
         )
     t_dp = time.perf_counter() - t0
 
-    # 4. Exact branch-and-bound nominal filter (E_final >= E_nom ALWAYS) + continuous 3-layer E-values!
+    # 4. Exact branch-and-bound nominal filter + vectorized Layer-3 + continuous 2-dist E-values!
     t0 = time.perf_counter()
     tau_per_strand = compute_tau_batch_cpu(qdata["s_offsets"], qdata["q_aa_flat"])
     cal_evo, cal_joint = models.cal_evo, models.cal_joint
@@ -681,28 +708,29 @@ def search(
             ev_nom_min = np.minimum(ev_nom_e, ev_nom_j)
         else:
             ev_nom_min = ev_nom_e
-        # Exact mathematical pruning: Layer 2 & Layer 3 only increase E-values, so E_nom > evalue => E_final > evalue!
         nom_idx = np.nonzero(ev_nom_min <= evalue)[0].astype(np.int32)
     else:
         nom_idx = np.empty(0, dtype=np.int32)
 
-    rev_evo_qt: dict[tuple[int, int], float] = {}
-    rev_jnt_qt: dict[tuple[int, int], float] = {}
     if len(nom_idx) > 0:
-        # Uniform 2-strand reflected-window Layer-3 Q vs rev(T) on ALL nominal survivors (zero E<=0.1 cliff!)
-        rev_pairs_set = set()
-        for k in nom_idx:
-            si_k = int(pair_q[k]); ti_k = int(pair_t[k]); off_k = int(pair_off[k]); ln_k = int(pair_len[k])
-            rev_pairs_set.add((si_k, ti_k, off_k, ln_k))
-            opp = si_k ^ 1; sL = int(qdata["s_lens"][opp])
-            if sL >= 9:
-                o2 = max(0, sL - off_k - ln_k)
-                l2 = min(ln_k, sL - o2)
-                rev_pairs_set.add((opp, ti_k, o2, l2))
-        r_pq = np.array([x[0] for x in rev_pairs_set], dtype=np.int32)
-        r_pt = np.array([x[1] for x in rev_pairs_set], dtype=np.int32)
-        r_po = np.array([x[2] for x in rev_pairs_set], dtype=np.int32)
-        r_pl = np.array([x[3] for x in rev_pairs_set], dtype=np.int32)
+        # Vectorized NumPy construction & dedup of uniform 2-strand reflected-window Layer-3 pairs!
+        pq_n = pair_q[nom_idx]; pt_n = pair_t[nom_idx]; po_n = pair_off[nom_idx]; pl_n = pair_len[nom_idx]
+        opp_n = pq_n ^ 1
+        sL_opp = qdata["s_lens"][opp_n].astype(np.int32)
+        valid_opp = sL_opp >= 9
+        o2_n = np.maximum(0, sL_opp[valid_opp] - po_n[valid_opp] - pl_n[valid_opp])
+        l2_n = np.minimum(pl_n[valid_opp], sL_opp[valid_opp] - o2_n)
+
+        all_rpq = np.concatenate([pq_n, opp_n[valid_opp]])
+        all_rpt = np.concatenate([pt_n, pt_n[valid_opp]])
+        all_rpo = np.concatenate([po_n, o2_n])
+        all_rpl = np.concatenate([pl_n, l2_n])
+
+        ord_r = np.lexsort((all_rpl, all_rpo, all_rpt, all_rpq))
+        s_rpq, s_rpt, s_rpo, s_rpl = all_rpq[ord_r], all_rpt[ord_r], all_rpo[ord_r], all_rpl[ord_r]
+        kp_r = np.empty(len(s_rpq), dtype=bool); kp_r[0] = True
+        kp_r[1:] = (s_rpq[1:] != s_rpq[:-1]) | (s_rpt[1:] != s_rpt[:-1]) | (s_rpo[1:] != s_rpo[:-1]) | (s_rpl[1:] != s_rpl[:-1])
+        r_pq, r_pt, r_po, r_pl = s_rpq[kp_r], s_rpt[kp_r], s_rpo[kp_r], s_rpl[kp_r]
 
         if use_cuda_dp:
             r_ev, r_jn = fsw3_dual_score_batch_cuda(
@@ -716,38 +744,41 @@ def search(
                 idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_rvq, idx.t_bias,
                 models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs, stop_pen, True, use_joint_channel,
             )
-        for rk in range(len(r_pq)):
-            key = (int(r_pq[rk]) >> 1, int(r_pt[rk]))
-            if float(r_ev[rk]) > rev_evo_qt.get(key, 0.0): rev_evo_qt[key] = float(r_ev[rk])
-            if use_joint_channel and float(r_jn[rk]) > rev_jnt_qt.get(key, 0.0): rev_jnt_qt[key] = float(r_jn[rk])
+
+        # Vectorized max-reduction by 64-bit (qi, ti) key via sort + reduceat!
+        r_keys = ((r_pq.astype(np.int64) >> 1) << 32) | r_pt.astype(np.int64)
+        ord_k = np.argsort(r_keys)
+        sk = r_keys[ord_k]
+        u_keys, u_idx = np.unique(sk, return_index=True)
+        u_re = np.maximum.reduceat(r_ev[ord_k], u_idx)
+        u_rj = np.maximum.reduceat(r_jn[ord_k], u_idx) if use_joint_channel else np.zeros(len(u_keys), dtype=np.float32)
+
+        n_keys = ((pq_n.astype(np.int64) >> 1) << 32) | pt_n.astype(np.int64)
+        pos_k = np.searchsorted(u_keys, n_keys)
+        rev_e_arr = u_re[pos_k].astype(np.float32)
+        rev_j_arr = u_rj[pos_k].astype(np.float32)
 
         lam_ya_ratio = solve_yu_altschul_batch_fast(
-            pair_q[nom_idx], pair_t[nom_idx], pair_off[nom_idx], pair_len[nom_idx],
+            pq_n, pt_n, po_n, pl_n,
             qdata["s_offsets"], qdata["q_aa_flat"], idx.t_offsets, idx.t_aa, idx.t_rvq,
             models.rvq_cb, BLOSUM62_NATS, models.aa_bg, 1.0, False,
         )
         lam_3d_ratio = solve_joint_product_mgf_ya_fast(
-            pair_q[nom_idx], pair_t[nom_idx], pair_off[nom_idx], pair_len[nom_idx],
+            pq_n, pt_n, po_n, pl_n,
             qdata["s_offsets"], qdata["q_aa_flat"], qdata["q_3di_flat"], q_alpha_joint, q_bias,
             idx.t_offsets, idx.t_3di, idx.t_bias, BLOSUM62_NATS, MAT3DI_NATS,
             models.aa_bg.astype(np.float64), idx.bg3_f64,
         ) if use_joint_channel else np.ones(len(nom_idx), dtype=np.float32)
-    else:
-        lam_ya_ratio = np.empty(0, dtype=np.float32)
-        lam_3d_ratio = np.empty(0, dtype=np.float32)
 
-    per_q_best = [{} for _ in range(Nq)]
-    if len(nom_idx) > 0:
-        rev_e_arr = np.fromiter((rev_evo_qt.get((int(pair_q[k]) >> 1, int(pair_t[k])), 0.0) for k in nom_idx), dtype=np.float32, count=len(nom_idx))
-        rev_j_arr = np.fromiter((rev_jnt_qt.get((int(pair_q[k]) >> 1, int(pair_t[k])), 0.0) for k in nom_idx), dtype=np.float32, count=len(nom_idx)) if use_joint_channel else np.zeros(len(nom_idx), dtype=np.float32)
         ev_arr, bits_arr, chj_arr = score_survivors_batch_numba(
             nom_idx, pair_q, pair_t, qdata["q_nt_lens"], idx.t_offsets,
             sc_evo, sc_jnt, rev_e_arr, rev_j_arr, tau_per_strand, lam_ya_ratio, lam_3d_ratio,
             areas_e, areas_j,
-            cal_evo.lam0, cal_evo.K0, cal_evo.h_entropy,
-            cal_joint.lam0, cal_joint.K0, cal_joint.h_entropy,
+            cal_evo.lam0, cal_evo.K0, cal_evo.h_entropy, cal_evo.lam_rev, cal_evo.K_rev,
+            cal_joint.lam0, cal_joint.K0, cal_joint.h_entropy, cal_joint.lam_rev, cal_joint.K_rev,
             use_joint_channel, False,
         )
+        per_q_best = [{} for _ in range(Nq)]
         pass_i = np.nonzero(ev_arr <= evalue)[0]
         for ii in pass_i:
             k = int(nom_idx[ii]); qi = int(pair_q[k]) >> 1; ti = int(pair_t[k])
@@ -755,6 +786,8 @@ def search(
             prev = per_q_best[qi].get(ti)
             if prev is None or (ev < prev[0]) or (ev == prev[0] and bits > prev[1]):
                 per_q_best[qi][ti] = (ev, bits, k, ch_j)
+    else:
+        per_q_best = [{} for _ in range(Nq)]
 
     fin_meta = []
     for qi in range(Nq):

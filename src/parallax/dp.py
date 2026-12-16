@@ -1,4 +1,4 @@
-"""PARALLAX v0.5 Unified 2-Strand Native 3-Phase Frameshift + Stop-Codon-Tolerant Smith-Waterman DP.
+"""PARALLAX v0.6 Unified 2-Strand Native 3-Phase Frameshift + Stop-Codon-Tolerant Smith-Waterman DP.
 Supports bidirectional 3Di compositional bias (query + target, 1 B/res) across:
   1) __half2 packed CUDA warp-shuffle dual-channel kernel (`libparallax_cuda.so`) on NVIDIA GPUs
   2) 32-wide AVX-512 int16 OpenMP dual-channel kernel (`libparallax_fast.so`) with portable OpenMP fallback
@@ -431,7 +431,7 @@ def fsw3_dual_score_batch_cuda(
     g_pq_s = g_pq[order].contiguous(); g_pt_s = g_pt[order].contiguous()
     g_po_s = g_po[order].contiguous(); g_pl_s = g_pl[order].contiguous()
 
-    # Packed __half2 uses half the registers -> launch up to 792 blocks (6,336 simultaneous warps on H100!)
+    # Packed __half2 uses half the registers -> launch up to 792 blocks (6,336 simultaneous warps on GPU!)
     n_blocks = min(792, max(32, (P + 7) // 8))
     max_lq_stride = int(g_pl.max().item()) + 4
     # 2 __half2s per (warp, row) = 4 float16 = 8 bytes (half of v0.1!)

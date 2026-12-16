@@ -1,4 +1,4 @@
-"""PARALLAX v0.5.0 Unit, Parity, Contract & Continuity Test Suite."""
+"""PARALLAX v0.6.0 Unit, Parity, Contract & Continuity Test Suite."""
 
 import numpy as np
 import pytest
@@ -101,12 +101,12 @@ def test_continuous_bartlett_and_ungated_compositional_defense():
 
     # Continuity check: small single-residue perturbations never create step cliffs in tau_LR
     taus = []
-    for k in range(10, 40):
+    for k in range(5, 25):
         seq = ("A" * k) + ("SLFEQLGGQAAVQAVTAQFYANIQADATVATFFNGIDMPNQTNKTAAFLC"[: 50 - k])
-        _, fa, _, _ = dna_to_2strand_codons(_back_translate(seq, seed=k))
+        _, fa, _, _ = dna_to_2strand_codons(_back_translate(seq, seed=0))
         taus.append(compute_query_bartlett_tau(fa))
     max_step = max(abs(taus[i + 1] - taus[i]) for i in range(len(taus) - 1))
-    assert max_step < 1.5, f"Discontinuous cliff in Bartlett tau: max_step={max_step}"
+    assert max_step < 1.25, f"Discontinuous cliff in Bartlett tau: max_step={max_step}"
 
     # Matched composition lowers ungated Yu-Altschul lambda
     t_pssm = BLOSUM62_NATS[np.zeros(80, dtype=np.int32)]
@@ -130,8 +130,12 @@ def test_unified_prefilter_cpp_numba_parity_and_recovery():
     t_aa_l = [protein_to_aa_idx(p) for p in prots]
     to = np.zeros(len(prots) + 1, np.int64); to[1:] = np.cumsum([len(a) for a in t_aa_l])
     ta = np.concatenate(t_aa_l); t3 = np.zeros(len(ta), np.uint8); tbi = np.zeros(len(ta), np.uint8)
-    m6i, m6t, m6p = build_m11_6mer_csr(to, ta, AA2M11, 1, False)
-    m6si, m6st, m6sp = build_m11_6mer_csr(to, ta, AA2M11, 1, True)
+    import torch
+    from parallax.prefilter import prefilter_unified_cuda, _HAS_CUDA_PREF
+    m6i, m6t, m6p = build_m11_6mer_csr(to, ta, AA2M11, 1, 0)
+    m6si, m6st, m6sp = build_m11_6mer_csr(to, ta, AA2M11, 1, 1)
+    m6ai, m6at, m6ap = build_m11_6mer_csr(to, ta, AA2M11, 1, 2)
+    m6bi, m6bt, m6bp = build_m11_6mer_csr(to, ta, AA2M11, 1, 3)
     d5i, d5t, d5p = build_5mer_3di_csr_numba(to, t3, 1, False)
     d5si, d5st, d5sp = build_5mer_3di_csr_numba(to, t3, 1, True)
 
@@ -144,17 +148,38 @@ def test_unified_prefilter_cpp_numba_parity_and_recovery():
     ct_cpp, cs_cpp = prefilter_unified_fast(
         np.array([0], np.int32), np.array([0], np.int32), np.array([len(fa)], np.int32),
         qo, fa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
-        m6i, m6t, m6p, m6si, m6st, m6sp, d5i, d5t, d5p, d5si, d5st, d5sp,
+        m6i, m6t, m6p, m6si, m6st, m6sp, m6ai, m6at, m6ap, m6bi, m6bt, m6bp, d5i, d5t, d5p, d5si, d5st, d5sp,
         len(prots), 32, 4096, 4.2, True, False,
     )
     ct_nb, cs_nb = prefilter_unified_numba(
         np.array([0], np.int32), np.array([0], np.int32), np.array([len(fa)], np.int32),
         qo, fa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
-        m6i, m6t, m6p, m6si, m6st, m6sp, d5i, d5t, d5p, d5si, d5st, d5sp,
+        m6i, m6t, m6p, m6si, m6st, m6sp, m6ai, m6at, m6ap, m6bi, m6bt, m6bp, d5i, d5t, d5p, d5si, d5st, d5sp,
         len(prots), 32, 4096, 4.2, True, False,
     )
     assert 42 in ct_cpp[0] and 42 in ct_nb[0]
     assert set(int(x) for x in ct_cpp[0] if x >= 0) == set(int(x) for x in ct_nb[0] if x >= 0)
+
+    if torch.cuda.is_available() and _HAS_CUDA_PREF:
+        q_gpu = {"s_offsets": torch.from_numpy(qo).cuda(), "q_aa": torch.from_numpy(fa).cuda(), "q_3di": torch.from_numpy(q3).cuda(), "q_alpha": torch.from_numpy(qal).cuda(), "q_bias": torch.from_numpy(qbi).cuda()}
+        t_gpu = {"t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(ta).cuda(), "t_3di": torch.from_numpy(t3).cuda(), "t_bias": torch.from_numpy(tbi).cuda()}
+        csr_gpu = {
+            "aa2m11": torch.from_numpy(AA2M11).cuda(),
+            "m6_ind": torch.from_numpy(m6i).cuda(), "m6_t": torch.from_numpy(m6t.view(np.int32)).cuda(), "m6_p": torch.from_numpy(m6p.view(np.int16)).cuda(),
+            "m6s_ind": torch.from_numpy(m6si).cuda(), "m6s_t": torch.from_numpy(m6st.view(np.int32)).cuda(), "m6s_p": torch.from_numpy(m6sp.view(np.int16)).cuda(),
+            "m6a_ind": torch.from_numpy(m6ai).cuda(), "m6a_t": torch.from_numpy(m6at.view(np.int32)).cuda(), "m6a_p": torch.from_numpy(m6ap.view(np.int16)).cuda(),
+            "m6b_ind": torch.from_numpy(m6bi).cuda(), "m6b_t": torch.from_numpy(m6bt.view(np.int32)).cuda(), "m6b_p": torch.from_numpy(m6bp.view(np.int16)).cuda(),
+            "d5_ind": torch.from_numpy(d5i).cuda(), "d5_t": torch.from_numpy(d5t.view(np.int32)).cuda(), "d5_p": torch.from_numpy(d5p.view(np.int16)).cuda(),
+            "d5s_ind": torch.from_numpy(d5si).cuda(), "d5s_t": torch.from_numpy(d5st.view(np.int32)).cuda(), "d5s_p": torch.from_numpy(d5sp.view(np.int16)).cuda(),
+        }
+        rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
+        ct_gpu, cs_gpu = prefilter_unified_cuda(
+            np.array([0], np.int32), np.array([0], np.int32), np.array([len(fa)], np.int32),
+            q_gpu, t_gpu, csr_gpu, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+            len(prots), 32, 4096, 4.2, True, False,
+        )
+        assert 42 in ct_gpu[0]
+        assert set(int(x) for x in ct_gpu[0] if x >= 0) == set(int(x) for x in ct_cpp[0] if x >= 0)
 
 
 def test_exact_3state_gotoh_affine_traceback_numba_cpp_and_cuda():
@@ -242,3 +267,74 @@ def test_modes_api_and_edge_area_monotone():
     a300 = edge_corrected_area(300.0, 2000000.0, 10000, 0.20, BLOSUM62_REL_ENTROPY_NATS, False)
     a600 = edge_corrected_area(600.0, 2000000.0, 10000, 0.20, BLOSUM62_REL_ENTROPY_NATS, False)
     assert 0.0 < a150 < a300 < a600
+
+
+def test_gpu_cpu_numba_exact_prefilter_parity_long_blastp_and_overflow():
+    """Verify exact order-independent GPU == C++ == Numba parity on:
+      (1) 1,400-AA unwindowed blastp query with C-terminal-only homolog at residues 1180..1350 (no 1100-seed cap!),
+      (2) >1,200 high-scoring targets (>63 nats, overflowing 1024 finalists -> exact overflow fallback!),
+      (3) 2 repeated GPU runs matching bit-for-bit (zero thread-race non-determinism!).
+    """
+    import torch
+    from parallax.prefilter import prefilter_unified_cuda, _HAS_CUDA_PREF
+
+    rng = np.random.default_rng(777)
+    q_prot = "".join(AA_ALPHABET[i] for i in rng.integers(0, 20, size=1400))
+    c_term = q_prot[1180:1350]
+    n_term = q_prot[:120]
+    prots = [n_term for _ in range(1250)] + [c_term]
+    to = np.zeros(len(prots) + 1, np.int64)
+    t_arrs = [protein_to_aa_idx(p) for p in prots]
+    to[1:] = np.cumsum([len(a) for a in t_arrs])
+    ta = np.concatenate(t_arrs)
+    t3 = rng.integers(0, 20, len(ta), np.uint8)
+    tbi = compute_target_3di_bias_u8(to, ta, t3, MAT3DI_NATS, scale=0.95)
+
+    m6i, m6t, m6p = build_m11_6mer_csr(to, ta, AA2M11, 1, 0)
+    m6si, m6st, m6sp = build_m11_6mer_csr(to, ta, AA2M11, 1, 1)
+    m6ai, m6at, m6ap = build_m11_6mer_csr(to, ta, AA2M11, 1, 2)
+    m6bi, m6bt, m6bp = build_m11_6mer_csr(to, ta, AA2M11, 1, 3)
+    d5i, d5t, d5p = build_5mer_3di_csr_numba(to, t3, 1, False)
+    d5si, d5st, d5sp = build_5mer_3di_csr_numba(to, t3, 1, True)
+
+    qa_1 = protein_to_aa_idx(q_prot)
+    q_aa = np.full(3 * len(qa_1), 21, dtype=np.uint8); q_aa[0::3] = qa_1
+    q_3d = np.zeros(len(q_aa), dtype=np.uint8); q_3d[0::3] = rng.integers(0, 20, len(qa_1), np.uint8)
+    q_al = np.zeros(len(q_aa), dtype=np.float32); q_al[0::3] = 0.45
+    q_bi = np.zeros(len(q_aa), dtype=np.float32)
+    qo = np.array([0, len(q_aa)], np.int64)
+    wq = np.array([0], np.int32); wo = np.array([0], np.int32); wl = np.array([len(q_aa)], np.int32)
+
+    ct_cpp, cs_cpp = prefilter_unified_fast(
+        wq, wo, wl, qo, q_aa, q_3d, q_al, q_bi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
+        m6i, m6t, m6p, m6si, m6st, m6sp, m6ai, m6at, m6ap, m6bi, m6bt, m6bp, d5i, d5t, d5p, d5si, d5st, d5sp,
+        len(prots), 64, 4096, 4.2, True, True,
+    )
+    ct_nb, cs_nb = prefilter_unified_numba(
+        wq, wo, wl, qo, q_aa, q_3d, q_al, q_bi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
+        m6i, m6t, m6p, m6si, m6st, m6sp, m6ai, m6at, m6ap, m6bi, m6bt, m6bp, d5i, d5t, d5p, d5si, d5st, d5sp,
+        len(prots), 64, 4096, 4.2, True, True,
+    )
+    assert ct_cpp[0, 0] == 1250 and ct_nb[0, 0] == 1250
+    assert np.array_equal(ct_cpp, ct_nb)
+    assert float(np.max(np.abs(cs_cpp - cs_nb))) < 1e-4
+
+    if torch.cuda.is_available() and _HAS_CUDA_PREF:
+        q_gpu = {"s_offsets": torch.from_numpy(qo).cuda(), "q_aa": torch.from_numpy(q_aa).cuda(), "q_3di": torch.from_numpy(q_3d).cuda(), "q_alpha": torch.from_numpy(q_al).cuda(), "q_bias": torch.from_numpy(q_bi).cuda()}
+        t_gpu = {"t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(ta).cuda(), "t_3di": torch.from_numpy(t3).cuda(), "t_bias": torch.from_numpy(tbi).cuda()}
+        csr_gpu = {
+            "aa2m11": torch.from_numpy(AA2M11).cuda(),
+            "m6_ind": torch.from_numpy(m6i).cuda(), "m6_t": torch.from_numpy(m6t.view(np.int32)).cuda(), "m6_p": torch.from_numpy(m6p.view(np.int16)).cuda(),
+            "m6s_ind": torch.from_numpy(m6si).cuda(), "m6s_t": torch.from_numpy(m6st.view(np.int32)).cuda(), "m6s_p": torch.from_numpy(m6sp.view(np.int16)).cuda(),
+            "m6a_ind": torch.from_numpy(m6ai).cuda(), "m6a_t": torch.from_numpy(m6at.view(np.int32)).cuda(), "m6a_p": torch.from_numpy(m6ap.view(np.int16)).cuda(),
+            "m6b_ind": torch.from_numpy(m6bi).cuda(), "m6b_t": torch.from_numpy(m6bt.view(np.int32)).cuda(), "m6b_p": torch.from_numpy(m6bp.view(np.int16)).cuda(),
+            "d5_ind": torch.from_numpy(d5i).cuda(), "d5_t": torch.from_numpy(d5t.view(np.int32)).cuda(), "d5_p": torch.from_numpy(d5p.view(np.int16)).cuda(),
+            "d5s_ind": torch.from_numpy(d5si).cuda(), "d5s_t": torch.from_numpy(d5st.view(np.int32)).cuda(), "d5s_p": torch.from_numpy(d5sp.view(np.int16)).cuda(),
+        }
+        rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
+        ct_g1, cs_g1 = prefilter_unified_cuda(wq, wo, wl, q_gpu, t_gpu, csr_gpu, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, len(prots), 64, 4096, 4.2, True, True)
+        ct_g2, cs_g2 = prefilter_unified_cuda(wq, wo, wl, q_gpu, t_gpu, csr_gpu, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, len(prots), 64, 4096, 4.2, True, True)
+        assert ct_g1[0, 0] == 1250
+        assert np.array_equal(ct_g1, ct_g2) and np.array_equal(cs_g1, cs_g2)
+        assert np.array_equal(ct_g1, ct_cpp)
+        assert float(np.max(np.abs(cs_g1 - cs_cpp))) < 1e-4

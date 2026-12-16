@@ -1,4 +1,4 @@
-"""PARALLAX v0.5 Multi-Mode Alignment Engine: `blastp`, `tblastn`, and `tblastx`.
+"""PARALLAX v0.6 Multi-Mode Alignment Engine: `blastp`, `tblastn`, and `tblastx`.
 Reuses the exact same distilled structural-evolutionary encoder, unified 6-M11 + 5-3Di
 1-hit index + always-on dense retrieval, native CUDA/AVX-512/AVX2/Numba kernels, and
 continuous 3-layer E-value engine as `blastx` — writing standard 12-column BLAST `outfmt 6`.
@@ -15,7 +15,7 @@ from .tables import (
     AA_ALPHABET, BLOSUM62_NATS, MAT3DI_NATS, STOP_IDX,
     dna_to_2strand_codons, protein_to_aa_idx,
 )
-from .prefilter import AA2M11, prefilter_unified_fast
+from .prefilter import AA2M11, prefilter_unified_fast, prefilter_unified_cuda
 from .dp import (
     compute_3di_comp_bias_cpu,
     fsw3_dual_score_batch_cpu,
@@ -104,15 +104,35 @@ def blastp(
     win_q_off = np.zeros(len(win_q_idx), dtype=np.int32)
     win_q_len = s_lens[win_q_idx].astype(np.int32) if len(win_q_idx) else np.empty(0, dtype=np.int32)
 
-    cand_t, _ = prefilter_unified_fast(
-        win_q_idx, win_q_off, win_q_len,
-        s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
-        idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_bias,
-        BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
-        idx.m6_ind, idx.m6_t, idx.m6_p, idx.m6s_ind, idx.m6s_t, idx.m6s_p,
-        idx.d5_ind, idx.d5_t, idx.d5_p, idx.d5s_ind, idx.d5s_t, idx.d5s_p,
-        idx.n_targets, SPARSE_TOP_K, MAX_POSTING_DF, MIN_UNGAPPED_SCORE, True, use_joint_channel,
-    )
+    use_cuda_dp = (str(models.device).startswith("cuda") and _CUDA_LIB is not None and len(win_q_idx) > 0)
+    q_gpu = None; t_gpu = None
+    if use_cuda_dp:
+        t_gpu = idx.get_dp_gpu(models.device)
+        q_gpu = {
+            "s_offsets": torch.from_numpy(s_offsets).to(models.device),
+            "q_aa": torch.from_numpy(q_aa_flat).to(models.device),
+            "q_3di": torch.from_numpy(q_3di_flat).to(models.device),
+            "q_alpha": torch.from_numpy(q_alpha_joint).to(models.device),
+            "q_bias": torch.from_numpy(q_bias).to(models.device),
+        }
+    csr_gpu = idx.get_csr_gpu(models.device) if use_cuda_dp else None
+    if csr_gpu is not None:
+        cand_t, _ = prefilter_unified_cuda(
+            win_q_idx, win_q_off, win_q_len, q_gpu, t_gpu, csr_gpu,
+            models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+            idx.n_targets, SPARSE_TOP_K, MAX_POSTING_DF, MIN_UNGAPPED_SCORE, True, use_joint_channel,
+        )
+    else:
+        cand_t, _ = prefilter_unified_fast(
+            win_q_idx, win_q_off, win_q_len,
+            s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
+            idx.t_offsets, idx.t_aa, idx.t_3di, idx.t_bias,
+            BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
+            idx.m6_ind, idx.m6_t, idx.m6_p, idx.m6s_ind, idx.m6s_t, idx.m6s_p,
+            idx.m6a_ind, idx.m6a_t, idx.m6a_p, idx.m6b_ind, idx.m6b_t, idx.m6b_p,
+            idx.d5_ind, idx.d5_t, idx.d5_p, idx.d5s_ind, idx.d5s_t, idx.d5s_p,
+            idx.n_targets, SPARSE_TOP_K, MAX_POSTING_DF, MIN_UNGAPPED_SCORE, True, use_joint_channel,
+        )
 
     valid_m = cand_t >= 0
     w_ids, _ = np.nonzero(valid_m)
@@ -157,16 +177,7 @@ def blastp(
     # 3. Exact phase-0 protein-to-protein SW DP (fs=500, stop=-500)
     t0 = time.perf_counter()
     fs_prot = 500.0; stop_prot = -500.0
-    use_cuda_dp = (str(models.device).startswith("cuda") and _CUDA_LIB is not None and len(pair_q) > 0)
-    if use_cuda_dp:
-        t_gpu = idx.get_dp_gpu(models.device)
-        q_gpu = {
-            "s_offsets": torch.from_numpy(s_offsets).to(models.device),
-            "q_aa": torch.from_numpy(q_aa_flat).to(models.device),
-            "q_3di": torch.from_numpy(q_3di_flat).to(models.device),
-            "q_alpha": torch.from_numpy(q_alpha_joint).to(models.device),
-            "q_bias": torch.from_numpy(q_bias).to(models.device),
-        }
+    if use_cuda_dp and len(pair_q) > 0:
         sc_evo, sc_jnt = fsw3_dual_score_batch_cuda(
             pair_q, pair_t, pair_off, pair_len, q_gpu, t_gpu,
             models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, go, ge, fs_prot, stop_prot, False, use_joint_channel,
@@ -241,8 +252,8 @@ def blastp(
             nom_idx, pair_q, pair_t, q_aa_lens, idx.t_offsets,
             sc_evo, sc_jnt, rev_evo, rev_jnt, tau_per_q, lam_ya_ratio, lam_3d_ratio,
             areas_e, areas_j,
-            cal_evo.lam0, cal_evo.K0, cal_evo.h_entropy,
-            cal_joint.lam0, cal_joint.K0, cal_joint.h_entropy,
+            cal_evo.lam0, cal_evo.K0, cal_evo.h_entropy, cal_evo.lam_rev, cal_evo.K_rev,
+            cal_joint.lam0, cal_joint.K0, cal_joint.h_entropy, cal_joint.lam_rev, cal_joint.K_rev,
             use_joint_channel, True,
         )
         pass_i = np.nonzero(ev_arr <= evalue)[0]

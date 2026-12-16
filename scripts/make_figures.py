@@ -174,8 +174,9 @@ def fig1():
     ymax_t = max(7.6, max(ts) * 1.48); ax.set_ylim(0, ymax_t); ax.set_xlim(-0.9, 2.9); ax.set_xticks([]); ax.set_yticks([0, 3, 6, 9] if ymax_t > 8.5 else [0, 2, 4, 6])
     ax.set_ylabel("Wall time (s), lower is better")
     ax.text(0.02, 0.97, "Time", transform=ax.transAxes, fontsize=7.8, va="top", ha="left", color="#222222")
-    tnote = (f"{ts[0] / ts[2]:.1f}\u00d7 faster than\nDIAMOND ({nqb / ts[2]:.0f} q/s)" if ts[2] < ts[0]
-             else f"{ts[2] / ts[0]:.2f}\u00d7 DIAMOND's\ntime ({nqb / ts[2]:.0f} q/s)")
+    qps = nqb / round(ts[2], 2)                                                    # from the time as printed on the bar
+    tnote = (f"{ts[0] / ts[2]:.1f}\u00d7 faster than\nDIAMOND ({qps:.0f} q/s)" if ts[2] < ts[0]
+             else f"{ts[2] / ts[0]:.2f}\u00d7 DIAMOND's\ntime ({qps:.0f} q/s)")
     ax.text(0.02, 0.875, tnote, transform=ax.transAxes, fontsize=6.8, va="top", ha="left", color=NAVY, linespacing=1.25)
     print(f"fig1C time: parallax {ts[2]} s ({nqb / ts[2]:.1f} q/s) diamond {ts[0]} mmseqs {ts[1]} speedup vs diamond {ts[0] / ts[2]:.2f}")
     sub = gs[3].subgridspec(1, 2, width_ratios=[1.12, 1], wspace=0.62)
@@ -198,13 +199,13 @@ def fig1():
         ax.scatter([x], [y], s=46 if big else 26, color=C[k], ec="white", lw=0.6, zorder=4, marker="D" if big else "o")
     lab = {"parallax": (8, 0, "left", f"PARALLAX {VER}\n{pts['parallax'][0]:.1f} queries/s"), "parallax_8m": (8, -2, "left", "PARALLAX-8M\n(smaller encoder,\nv0.1.0 run)"),
            "diamond_ultra_fs15": (-6, 4, "right", "DIAMOND ultra -F 15"), "diamond_ultra_sensitive": (7, -2, "left", "ultra"),
-           "diamond_very_sensitive": (7, -5, "left", "very-sens."), "diamond_sensitive": (-6, -6, "right", "sensitive"),
+           "diamond_very_sensitive": (7, 1, "left", "very-sens."), "diamond_sensitive": (-6, -6, "right", "sensitive"),
            "diamond_fast": (-7, 0, "right", "DIAMOND fast"), "mmseqs_s7.5": (-12, -17, "right", "MMseqs2 -s 7.5"),
            "mmseqs_s4.0": (-7, -2, "right", "MMseqs2 -s 4.0"), "ncbi_blastx": (-16, -7, "right", "NCBI blastx")}
     for k, (dx, dy, ha, t) in lab.items():
         ax.annotate(t, pts[k], xytext=(dx, dy), textcoords="offset points", ha=ha, va="center", fontsize=6.6,
                     color=INK[k], fontweight="bold" if k == "parallax" else "normal", path_effects=HALO, zorder=5)
-    ax.set_xscale("log"); ax.set_xlim(20, 3200); ax.set_ylim(0, 0.48)
+    ax.set_xscale("log"); ax.set_xlim(20, 4600); ax.set_ylim(0, 0.48)
     ax.set_xticks([30, 100, 300, 1000, 3000]); ax.set_xticklabels(["30", "100", "300", "1,000", "3,000"]); ax.minorticks_off()
     ax.set_xlabel("Queries per second (log scale) \u2192 faster"); ax.set_ylabel("Superfamily sensitivity")
     ax.text(0.985, 0.985, "DNA queries, development set\nPARALLAX: one GPU + 32 cores, one setting\nOthers: 32 cores, one point per sensitivity tier",
@@ -254,7 +255,12 @@ def end_labels(ax, x, items, gap, size=6.6, dx=5):
 
 def fig2():
     fig = plt.figure(figsize=(7.8, 8.9))
-    fig.text(0.012, 0.987, "One PARALLAX setting has the highest short-read top-hit accuracy and keeps pace with a frameshift mode",
+    _o = [k for k in MAIN if k != "parallax"]
+    _rec = lambda d_: d_["nonself_sf_recall_1e3"]
+    long_lead = (all(_rec(PX[r]) > max(_rec(INC[k][r]) for k in _o) for r in ("long_fs05", "long_fs20", "long_fs50"))
+                 and _rec(B1["parallax"]["long_fs20"]) > max(_rec(B1[k]["long_fs20"]) for k in _o))
+    fig.text(0.012, 0.987, "One PARALLAX setting has the highest short-read top-hit accuracy and " +
+             ("the highest recall on indel-rich long reads" if long_lead else "keeps pace with a frameshift mode"),
              fontsize=9.4, color="#111111", va="top", ha="left")
     fig.canvas.draw()
     legend_row(fig, MAIN, 0.955, x0=0.012, names=SHORT)
@@ -313,8 +319,8 @@ def fig2():
         d = {k: [INC[k][r][metric] for r, _ in rates] for k in MAIN[:-1]}; d["parallax"] = [PX[r][metric] for r, _ in rates]; return d
     xs = [x for _, x in rates]
     for j, (metric, ylab, ylim, letter, title, gap) in enumerate([
-            ("nonself_sf_recall_1e3", "Remote-homolog recall at E \u2264 0.001", (0, 0.85), "B", "Recall holds up as indels accumulate", 0.042),
-            ("mean_best_hsp_coverage", "Fraction of the true region covered\nby the best alignment", (0.5, 1.02), "C", "Alignments stay in one piece", 0.026)]):
+            ("nonself_sf_recall_1e3", "Remote-homolog recall at E \u2264 0.001", (0, 0.85), "B", "Highest recall at every indel rate" if long_lead else "Recall holds up as indels accumulate", 0.042),
+            ("mean_best_hsp_coverage", "Fraction of the true region covered\nby the best alignment", (0.5, 1.02), "C", "Alignments stay in one piece, as in the frameshift mode", 0.026)]):
         ax = fig.add_subplot(sub[2 * j]); d = series(metric)
         for k in MAIN:
             top = k in ("parallax", "diamond_ultra_fs15")
@@ -650,8 +656,8 @@ def fig4():
     rB = pq / fsq
     slowest_dia = min(sp[k]["q_per_s"] for k in sp if k.startswith("diamond"))
     tB = ("Swiss-Prot: faster than NCBI blastx, slower than DIAMOND" if nb["q_per_s"] < pq < slowest_dia else
-          "Swiss-Prot scale: faster than DIAMOND's frameshift mode" if rB > 1.05 else "Swiss-Prot scale: slower than every other tool" if pq < nb["q_per_s"] else
-          "Swiss-Prot scale: level with DIAMOND's frameshift mode")
+          f"Swiss-Prot: faster than DIAMOND's frameshift\nmode, {pq / nb['q_per_s']:.1f}\u00d7 faster than NCBI blastx" if rB > 1.05 else "Swiss-Prot scale: slower than every other tool" if pq < nb["q_per_s"] else
+          f"Swiss-Prot: level with DIAMOND's frameshift\nmode, {pq / nb['q_per_s']:.1f}\u00d7 faster than NCBI blastx")
     ptitle(axb, "B", tB, dx=-110, up=27)
     axb.annotate(f"{pq / fsq:.2f}\u00d7 -F 15 mode\n{pq / nb['q_per_s']:.1f}\u00d7 NCBI blastx", (pq, len(rows) - 1 - rows.index("parallax")), xytext=(36, 0), textcoords="offset points",
                  fontsize=6.6, color=NAVY, va="center", ha="left", linespacing=1.3)
@@ -680,8 +686,10 @@ def fig4():
             u = "diamond_ultra_sensitive"; tP = lambda d_: d_["parallax"]["t_total_s"]
             hit = all(d_["parallax"]["discovery_rate_1e5"] >= d_[u]["discovery_rate_1e5"] for d_ in (B3, B4))
             fast = [tP(d_) < d_[u]["wall_s"] for d_ in (B3, B4)]
-            ptitle(a, "C", "Real genes, blind: " + ("hit rate at or above ultra, " if hit else "similar hit rate, ") +
-                   ("faster than ultra" if all(fast) else "similar time" if any(fast) else "slower than ultra"), dx=-100, up=27)
+            fsr = [d_["diamond_ultra_fs15"]["wall_s"] / tP(d_) for d_ in (B3, B4)]
+            ptitle(a, "C", "Real genes, blind: " + ("hit rate at or above\nultra, " if hit else "similar hit rate,\n") +
+                   (f"{min(fsr):.1f}\u2013{max(fsr):.1f}\u00d7 faster than -F 15" if min(fsr) > 1.2 else
+                    "faster than ultra" if all(fast) else "similar time" if any(fast) else "slower than ultra"), dx=-100, up=27)
     h = [Line2D([], [], marker="o", ls="none", mfc="white", mec="#444444", ms=4.4, mew=1.0, label=f"{B3['parallax']['n_queries']:,} fission-yeast genes"),
          Line2D([], [], marker="s", ls="none", mfc="#444444", mec="#444444", ms=4.2, mew=1.0, label=f"{B4['parallax']['n_queries']} viral genomes")]
     fig.legend(handles=h, loc="lower left", bbox_to_anchor=(x0 - 0.005, 0.440), ncol=2, fontsize=6.6, handletextpad=0.3, columnspacing=1.0, borderaxespad=0)

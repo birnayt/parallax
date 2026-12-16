@@ -70,7 +70,7 @@ class FastESM3DiRunner:
         self.hidden_size = self.model.hidden_size
 
     @torch.no_grad()
-    def _run_window_batches(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int):
+    def _run_window_batches(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None):
         """Run a list of length-bucketed batches; pools hidden states ON-DEVICE to avoid copying L*d tensors."""
         results = []
         dev_type = "cuda" if self._is_cuda else "cpu"
@@ -113,6 +113,28 @@ class FastESM3DiRunner:
                 p_cnt_np = pm_d.sum(dim=1).cpu().numpy().astype(np.float32)
             else:
                 p_sum_np = None; p_cnt_np = None
+            sub_out = None
+            if sub_spans is not None:
+                sub_out = []
+                h_f = h_b.float()
+                for bi, (seq_i, st, en, sub, L_full) in enumerate(b):
+                    L = en - st
+                    l_cut = 0 if (L_full <= max_win or st == 0) else (win_overlap // 2)
+                    r_cut = L if (L_full <= max_win or en == L_full) else (L - win_overlap // 2)
+                    g0, g1 = st + l_cut, st + r_cut
+                    for out_slot, sp_s, sp_e in sub_spans[seq_i]:
+                        ov0 = max(g0, sp_s); ov1 = min(g1, sp_e)
+                        if ov1 > ov0:
+                            s0, s1 = ov0 - st, ov1 - st
+                            ok = (sub[s0:s1] < 20).astype(np.float32)
+                            ok_sum = float(ok.sum())
+                            if ok_sum > 0.0:
+                                m_t = torch.from_numpy(ok).to(self.device).unsqueeze(-1)
+                                vec = (h_f[bi, s0:s1] * m_t).sum(dim=0).cpu().numpy().astype(np.float32)
+                                sub_out.append((out_slot, ok_sum, vec))
+                            else:
+                                vec = h_f[bi, s0:s1].sum(dim=0).cpu().numpy().astype(np.float32)
+                                sub_out.append((out_slot, float(s1 - s0), vec))
             for bi, (seq_i, st, en, sub, L_full) in enumerate(b):
                 L = en - st
                 results.append((
@@ -121,6 +143,7 @@ class FastESM3DiRunner:
                     ps_np[bi, :L] if need_pssm else None,
                     p_sum_np[bi] if need_pooled else None,
                     float(p_cnt_np[bi]) if need_pooled else 0.0,
+                    sub_out if bi == 0 else None,
                 ))
         return results
 
@@ -132,6 +155,8 @@ class FastESM3DiRunner:
         need_pooled: bool = False,
         max_win: int = 384,
         win_overlap: int = 48,
+        sub_spans: list[list[tuple[int, int, int]]] | None = None,
+        n_sub_out: int = 0,
     ):
         N = len(aa_arrays)
         s3di_top1 = [np.zeros(len(a), dtype=np.uint8) for a in aa_arrays]
@@ -154,7 +179,10 @@ class FastESM3DiRunner:
                     windows.append((idx, st, en, arr[st:en], L))
                     if en == L: break
         if not windows:
-            return s3di_top1, s3di_top2, conf, pssm_list, (np.zeros((N, self.hidden_size), dtype=np.float32) if need_pooled else None)
+            p_empty = np.zeros((N, self.hidden_size), dtype=np.float32) if need_pooled else None
+            if sub_spans is not None and n_sub_out > 0:
+                return s3di_top1, s3di_top2, conf, pssm_list, (p_empty, np.zeros((n_sub_out, self.hidden_size), dtype=np.float32), np.zeros(n_sub_out, dtype=bool))
+            return s3di_top1, s3di_top2, conf, pssm_list, p_empty
 
         windows.sort(key=lambda x: len(x[3]))
         max_tok = 48000 if self._is_cuda else 4096
@@ -179,19 +207,21 @@ class FastESM3DiRunner:
                 with ThreadPoolExecutor(max_workers=n_workers) as ex:
                     all_res = [
                         item
-                        for sub_r in ex.map(lambda sh: self._run_window_batches(sh, need_pssm, need_pooled, max_win, win_overlap), shards)
+                        for sub_r in ex.map(lambda sh: self._run_window_batches(sh, need_pssm, need_pooled, max_win, win_overlap, sub_spans), shards)
                         for item in sub_r
                     ]
             finally:
                 torch.set_num_threads(prev_threads)
         else:
-            all_res = self._run_window_batches(batches, need_pssm, need_pooled, max_win, win_overlap)
+            all_res = self._run_window_batches(batches, need_pssm, need_pooled, max_win, win_overlap, sub_spans)
 
         # Sort by (seq_i, st) before accumulating pooled_sum so multi-window float accumulation is 100% deterministic!
-        if need_pooled and len(all_res) > 1:
+        if (need_pooled or sub_spans is not None) and len(all_res) > 1:
             all_res.sort(key=lambda x: (x[0], x[1]))
 
-        for seq_i, st, en, L_full, t1, t2, cf, ps, p_sum, p_cnt in all_res:
+        sub_sum = np.zeros((n_sub_out, self.hidden_size), dtype=np.float32) if (sub_spans is not None and n_sub_out > 0) else None
+        sub_cnt = np.zeros(n_sub_out, dtype=np.float32) if (sub_spans is not None and n_sub_out > 0) else None
+        for seq_i, st, en, L_full, t1, t2, cf, ps, p_sum, p_cnt, s_out in all_res:
             L = en - st
             if L_full <= max_win:
                 s3di_top1[seq_i][:] = t1; s3di_top2[seq_i][:] = t2; conf[seq_i][:] = cf
@@ -205,9 +235,16 @@ class FastESM3DiRunner:
                 if need_pssm: pssm_list[seq_i][st + l_cut : st + r_cut] = ps[l_cut:r_cut]
             if need_pooled and p_sum is not None:
                 pooled_sum[seq_i] += p_sum; pooled_cnt[seq_i] += p_cnt
+            if s_out is not None and sub_sum is not None:
+                for out_slot, cnt_v, vec_v in s_out:
+                    sub_sum[out_slot] += vec_v; sub_cnt[out_slot] += cnt_v
 
         pooled_out = None
         if need_pooled:
             pooled_out = pooled_sum / np.maximum(pooled_cnt[:, None], 1.0)
             pooled_out /= np.maximum(np.linalg.norm(pooled_out, axis=-1, keepdims=True), 1e-6)
+        if sub_spans is not None and n_sub_out > 0:
+            sub_pooled = sub_sum / np.maximum(sub_cnt[:, None], 1.0)
+            sub_pooled /= np.maximum(np.linalg.norm(sub_pooled, axis=-1, keepdims=True), 1e-6)
+            return s3di_top1, s3di_top2, conf, pssm_list, (pooled_out, sub_pooled, sub_cnt > 0.0)
         return s3di_top1, s3di_top2, conf, pssm_list, pooled_out

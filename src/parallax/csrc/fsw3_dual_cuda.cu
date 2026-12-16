@@ -26,7 +26,7 @@ __device__ __forceinline__ __half2 warp_solve_E_h2(__half2 M_lane, __half2 E_0, 
 
 // 1 Warp (32 threads) per (Q, T) pair, processing Target T in 32-column __half2 register strips!
 // Packs (Evolutionary, Joint) into ONE __half2 register -> 1 instruction updates BOTH channels,
-// halving register pressure and L2 boundary bandwidth (~2x-3x faster on H100!).
+// halving register pressure and L2 boundary bandwidth (~2x-3x faster on GPU!).
 // Supports bidirectional 3Di compositional bias via t_bias_flat (uint8, 0.02 nats/unit).
 __global__ void fsw3_dual_warp_h2_kernel(
     int32_t P,
@@ -473,3 +473,430 @@ int parallax_cuda_fsw3_traceback(
 }
 
 } // extern "C"
+
+// =============================================================================
+// 3. GPU PERSISTENT-CTA UNIFIED DUAL-ALPHABET PREFILTER (EXACT PARITY WITH CPU)
+//    Order-independent 2-pass accumulator (b1 = max u; b2 = max u at 4<=|d-d1|<=60),
+//    position-tiled seed collection (arbitrary query length for blastx & blastp),
+//    direct-indexed lossless per-CTA buffers, and exact top-K with deterministic tie-break.
+// =============================================================================
+__device__ __forceinline__ float _gpu_ungapped_diag_dual(
+    const uint8_t* __restrict__ q_aa, const uint8_t* __restrict__ q_3d,
+    const float* __restrict__ q_al, const float* __restrict__ q_bi,
+    int32_t q_len, int32_t q_pos,
+    const uint8_t* __restrict__ t_aa, const uint8_t* __restrict__ t_3d,
+    const uint8_t* __restrict__ t_bi, int32_t t_len, int32_t t_pos
+) {
+    float ble = 0.0f, sce = 0.0f, blj = 0.0f, scj = 0.0f;
+    int32_t qi = q_pos, tj = t_pos;
+    while (qi >= 0 && tj >= 0) {
+        int qa = q_aa[qi], ta = t_aa[tj];
+        float se, sj;
+        if (qa >= 20 || ta >= 20) { se = -2.0f; sj = -2.0f; }
+        else {
+            se = c_b62_T[qa * 20 + ta];
+            float al = q_al[qi];
+            if (al > 0.0f) {
+                float bv = (t_bi != nullptr) ? (0.5f * (q_bi[qi] + (float)t_bi[tj] * 0.02f)) : q_bi[qi];
+                sj = (1.0f - al) * se + al * (c_m3di[(int)q_3d[qi] * 20 + (int)t_3d[tj]] - bv);
+            } else sj = se;
+        }
+        sce += se; scj += sj;
+        if (sce > ble) ble = sce;
+        if (scj > blj) blj = scj;
+        if ((ble - sce > 5.5f) && (blj - scj > 5.5f)) break;
+        qi -= 3; --tj;
+    }
+    float bre = 0.0f, brj = 0.0f; sce = 0.0f; scj = 0.0f;
+    qi = q_pos + 3; tj = t_pos + 1;
+    while (qi < q_len && tj < t_len) {
+        int qa = q_aa[qi], ta = t_aa[tj];
+        float se, sj;
+        if (qa >= 20 || ta >= 20) { se = -2.0f; sj = -2.0f; }
+        else {
+            se = c_b62_T[qa * 20 + ta];
+            float al = q_al[qi];
+            if (al > 0.0f) {
+                float bv = (t_bi != nullptr) ? (0.5f * (q_bi[qi] + (float)t_bi[tj] * 0.02f)) : q_bi[qi];
+                sj = (1.0f - al) * se + al * (c_m3di[(int)q_3d[qi] * 20 + (int)t_3d[tj]] - bv);
+            } else sj = se;
+        }
+        sce += se; scj += sj;
+        if (sce > bre) bre = sce;
+        if (scj > brj) brj = scj;
+        if ((bre - sce > 5.5f) && (brj - scj > 5.5f)) break;
+        qi += 3; ++tj;
+    }
+    float ue = ble + bre, uj = blj + brj;
+    return (ue > uj) ? ue : uj;
+}
+
+__device__ __forceinline__ uint32_t _f2u_pos(float f) {
+    return (f <= 0.0f) ? 0u : __float_as_uint(f);
+}
+
+__device__ __forceinline__ int _score_bucket_log(float sc) {
+    // 64 monotone log-scaled buckets covering [0, ~7000+] nats with fine resolution across 4..1000+ nats
+    int b = (int)(log2f(1.0f + fmaxf(0.0f, sc)) * 5.0f);
+    if (b < 0) b = 0;
+    if (b > 63) b = 63;
+    return b;
+}
+
+__device__ __forceinline__ int32_t _compute_seed_key(
+    int tbl, int32_t pos, const uint8_t* __restrict__ q_aa_w, const uint8_t* __restrict__ q_3d_w,
+    const uint8_t* __restrict__ sh_m11
+) {
+    if (tbl == 0) {
+        int c0 = sh_m11[q_aa_w[pos]], c1 = sh_m11[q_aa_w[pos+3]], c2 = sh_m11[q_aa_w[pos+6]];
+        int c3 = sh_m11[q_aa_w[pos+9]], c4 = sh_m11[q_aa_w[pos+12]], c5 = sh_m11[q_aa_w[pos+15]];
+        if (c0 < 11 && c1 < 11 && c2 < 11 && c3 < 11 && c4 < 11 && c5 < 11)
+            return ((((c0*11 + c1)*11 + c2)*11 + c3)*11 + c4)*11 + c5;
+    } else if (tbl == 1) {
+        int c0 = sh_m11[q_aa_w[pos]], c1 = sh_m11[q_aa_w[pos+3]], c3 = sh_m11[q_aa_w[pos+9]];
+        int c4 = sh_m11[q_aa_w[pos+12]], c5 = sh_m11[q_aa_w[pos+15]], c6 = sh_m11[q_aa_w[pos+18]];
+        if (c0 < 11 && c1 < 11 && c3 < 11 && c4 < 11 && c5 < 11 && c6 < 11)
+            return ((((c0*11 + c1)*11 + c3)*11 + c4)*11 + c5)*11 + c6;
+    } else if (tbl == 2) {
+        int c0 = sh_m11[q_aa_w[pos]], c1 = sh_m11[q_aa_w[pos+3]], c2 = sh_m11[q_aa_w[pos+6]];
+        int c4 = sh_m11[q_aa_w[pos+12]], c5 = sh_m11[q_aa_w[pos+15]], c6 = sh_m11[q_aa_w[pos+18]];
+        if (c0 < 11 && c1 < 11 && c2 < 11 && c4 < 11 && c5 < 11 && c6 < 11)
+            return ((((c0*11 + c1)*11 + c2)*11 + c4)*11 + c5)*11 + c6;
+    } else if (tbl == 3) {
+        int c0 = sh_m11[q_aa_w[pos]], c1 = sh_m11[q_aa_w[pos+3]], c3 = sh_m11[q_aa_w[pos+9]];
+        int c5 = sh_m11[q_aa_w[pos+15]], c6 = sh_m11[q_aa_w[pos+18]], c7 = sh_m11[q_aa_w[pos+21]];
+        if (c0 < 11 && c1 < 11 && c3 < 11 && c5 < 11 && c6 < 11 && c7 < 11)
+            return ((((c0*11 + c1)*11 + c3)*11 + c5)*11 + c6)*11 + c7;
+    } else if (tbl == 4) {
+        if (q_aa_w[pos]<20 && q_aa_w[pos+3]<20 && q_aa_w[pos+6]<20 && q_aa_w[pos+9]<20 && q_aa_w[pos+12]<20)
+            return (((((int)q_3d_w[pos]*20 + q_3d_w[pos+3])*20 + q_3d_w[pos+6])*20 + q_3d_w[pos+9])*20 + q_3d_w[pos+12]);
+    } else {
+        if (q_aa_w[pos]<20 && q_aa_w[pos+3]<20 && q_aa_w[pos+9]<20 && q_aa_w[pos+12]<20 && q_aa_w[pos+15]<20)
+            return (((((int)q_3d_w[pos]*20 + q_3d_w[pos+3])*20 + q_3d_w[pos+9])*20 + q_3d_w[pos+12])*20 + q_3d_w[pos+15]);
+    }
+    return -1;
+}
+
+__global__ void prefilter_unified_cuda_kernel(
+    int32_t W,
+    const int32_t* __restrict__ win_q_idx,
+    const int32_t* __restrict__ win_q_off,
+    const int32_t* __restrict__ win_q_len,
+    const int64_t* __restrict__ q_offsets,
+    const uint8_t* __restrict__ q_aa_flat,
+    const uint8_t* __restrict__ q_3di_flat,
+    const float* __restrict__ q_alpha_flat,
+    const float* __restrict__ q_bias_flat,
+    const int64_t* __restrict__ t_offsets,
+    const uint8_t* __restrict__ t_aa_flat,
+    const uint8_t* __restrict__ t_3di_flat,
+    const uint8_t* __restrict__ t_bias_flat,
+    const uint8_t* __restrict__ aa2m11,
+    const int64_t* __restrict__ m6_ind,  const uint32_t* __restrict__ m6_t,  const uint16_t* __restrict__ m6_p,
+    const int64_t* __restrict__ m6s_ind, const uint32_t* __restrict__ m6s_t, const uint16_t* __restrict__ m6s_p,
+    const int64_t* __restrict__ m6a_ind, const uint32_t* __restrict__ m6a_t, const uint16_t* __restrict__ m6a_p,
+    const int64_t* __restrict__ m6b_ind, const uint32_t* __restrict__ m6b_t, const uint16_t* __restrict__ m6b_p,
+    const int64_t* __restrict__ d5_ind,  const uint32_t* __restrict__ d5_t,  const uint16_t* __restrict__ d5_p,
+    const int64_t* __restrict__ d5s_ind, const uint32_t* __restrict__ d5s_t, const uint16_t* __restrict__ d5s_p,
+    int32_t n_targets, int32_t top_k_out, int32_t max_df,
+    float min_u_score, int32_t use_aa, int32_t use_3di,
+    uint64_t* __restrict__ scratch_b1,
+    uint32_t* __restrict__ scratch_b2,
+    int32_t* __restrict__ scratch_touched,
+    int32_t* __restrict__ cand_t,
+    float* __restrict__ cand_s
+) {
+    const int32_t cta = blockIdx.x;
+    const int32_t tid_t = threadIdx.x;
+    uint64_t* s_b1 = scratch_b1 + (int64_t)cta * n_targets;
+    uint32_t* s_b2 = scratch_b2 + (int64_t)cta * n_targets;
+    int32_t* s_touched = scratch_touched + (int64_t)cta * n_targets;
+
+    __shared__ uint8_t sh_m11[22];
+    __shared__ int32_t sh_ntouched;
+    __shared__ int32_t sh_seed_pos[1024];
+    __shared__ int64_t sh_seed_ls[1024];
+    __shared__ int32_t sh_seed_df[1024];
+    __shared__ int32_t sh_nseeds;
+
+    __shared__ int32_t sh_hist[64];
+    __shared__ int32_t sh_cut_bucket;
+    __shared__ int32_t sh_nfinal;
+    __shared__ int32_t sh_fin_tid[1024];
+    __shared__ float   sh_fin_sc[1024];
+    __shared__ float   sh_best_sc[256];
+    __shared__ int32_t sh_best_tid[256];
+    __shared__ int32_t sh_best_idx[256];
+
+    if (tid_t < 22) sh_m11[tid_t] = aa2m11[tid_t];
+    __syncthreads();
+
+    const int64_t* tbl_ind[6] = {m6_ind, m6s_ind, m6a_ind, m6b_ind, d5_ind, d5s_ind};
+    const uint32_t* tbl_t[6]  = {m6_t,   m6s_t,   m6a_t,   m6b_t,   d5_t,   d5s_t};
+    const uint16_t* tbl_p[6]  = {m6_p,   m6s_p,   m6a_p,   m6b_p,   d5_p,   d5s_p};
+
+    for (int32_t wi = cta; wi < W; wi += gridDim.x) {
+        if (tid_t == 0) sh_ntouched = 0;
+        if (tid_t < 64) sh_hist[tid_t] = 0;
+        __syncthreads();
+
+        int32_t qi = win_q_idx[wi], q_off = win_q_off[wi], q_len = win_q_len[wi];
+        int64_t qs = q_offsets[qi] + q_off;
+        const uint8_t* q_aa_w = q_aa_flat + qs;
+        const uint8_t* q_3d_w = q_3di_flat + qs;
+        const float* q_al_w = q_alpha_flat + qs;
+        const float* q_bi_w = q_bias_flat + qs;
+
+        // 2-pass exact order-independent accumulation:
+        //   pass=0: exact primary b1 = max_{h: u>=2.0} (u, diag) across all seeds (tiled by 1024 positions!)
+        //   pass=1: exact secondary b2 = max_{h: 4<=|d-d1|<=60 && u>=2.0} u (skips >99% postings via L2 s_b1 check!)
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1 && sh_ntouched == 0) break;
+            for (int tbl = 0; tbl < 6; ++tbl) {
+                if (tbl < 4 && !use_aa) continue;
+                if (tbl >= 4 && !use_3di) continue;
+                int32_t max_pos = (tbl == 0) ? (q_len - 15)
+                                : ((tbl == 1 || tbl == 2) ? (q_len - 18)
+                                : ((tbl == 3) ? (q_len - 21)
+                                : ((tbl == 4) ? (q_len - 12) : (q_len - 15))));
+                if (max_pos <= 0) continue;
+                const int64_t* indp = tbl_ind[tbl];
+                const uint32_t* pt_arr = tbl_t[tbl];
+                const uint16_t* pp_arr = tbl_p[tbl];
+
+                // Position-tiled in chunks of 1024 -> 100% lossless for arbitrary query length (blastx & blastp)!
+                for (int32_t pos0 = 0; pos0 < max_pos; pos0 += 1024) {
+                    int32_t pos_end = min(max_pos, pos0 + 1024);
+                    if (tid_t == 0) sh_nseeds = 0;
+                    __syncthreads();
+
+                    for (int32_t pos = pos0 + tid_t; pos < pos_end; pos += blockDim.x) {
+                        int32_t key = _compute_seed_key(tbl, pos, q_aa_w, q_3d_w, sh_m11);
+                        if (key >= 0) {
+                            int64_t ls = indp[key], le = indp[key + 1];
+                            int64_t df = le - ls;
+                            if (df > 0 && df <= max_df) {
+                                int32_t si = atomicAdd(&sh_nseeds, 1);
+                                sh_seed_pos[si] = pos; sh_seed_ls[si] = ls; sh_seed_df[si] = (int32_t)df;
+                            }
+                        }
+                    }
+                    __syncthreads();
+
+                    int32_t ns = sh_nseeds;
+                    if (ns > 0) {
+                        if (tid_t == 0) {
+                            int32_t acc = 0;
+                            for (int32_t si = 0; si < ns; ++si) {
+                                acc += sh_seed_df[si];
+                                sh_seed_df[si] = acc;
+                            }
+                        }
+                        __syncthreads();
+                        int32_t tot_hits = sh_seed_df[ns - 1];
+                        for (int32_t h = tid_t; h < tot_hits; h += blockDim.x) {
+                            int32_t lo = 0, hi = ns - 1;
+                            while (lo < hi) {
+                                int32_t mid = (lo + hi) >> 1;
+                                if (sh_seed_df[mid] <= h) lo = mid + 1;
+                                else hi = mid;
+                            }
+                            int32_t si = lo;
+                            int32_t prev_end = (si > 0) ? sh_seed_df[si - 1] : 0;
+                            int32_t off = h - prev_end;
+                            int32_t pos = sh_seed_pos[si];
+                            int32_t q_aa_pos = pos / 3;
+                            int64_t ls = sh_seed_ls[si];
+                            int32_t t_id = (int32_t)pt_arr[ls + off];
+                            int32_t tpos = (int32_t)pp_arr[ls + off];
+                            int32_t diag = q_aa_pos - tpos;
+
+                            if (pass == 0) {
+                                int64_t ts = t_offsets[t_id], te = t_offsets[t_id + 1];
+                                const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
+                                float u = _gpu_ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
+                                                                  t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos);
+                                if (u >= 2.0f) {
+                                    uint64_t pack = ((uint64_t)_f2u_pos(u) << 32) | (uint64_t)(uint32_t)(diag + 0x40000000);
+                                    uint64_t old_b1 = atomicMax((unsigned long long*)&s_b1[t_id], (unsigned long long)pack);
+                                    if (old_b1 == 0ULL) {
+                                        int32_t p = atomicAdd(&sh_ntouched, 1);
+                                        if (p < n_targets) s_touched[p] = t_id;
+                                    }
+                                }
+                            } else {
+                                uint64_t b1p = s_b1[t_id];
+                                if (b1p == 0ULL) continue;
+                                int32_t d1 = (int32_t)(b1p & 0xffffffffULL) - 0x40000000;
+                                int32_t dd = abs(diag - d1);
+                                if (dd <= 3 || dd > 60) continue;
+                                int64_t ts = t_offsets[t_id], te = t_offsets[t_id + 1];
+                                const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
+                                float u = _gpu_ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
+                                                                  t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos);
+                                if (u >= 2.0f) atomicMax(&s_b2[t_id], _f2u_pos(u));
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+
+        // Exact top-K extraction with log-scaled 64-bucket histogram + lossless overflow fallback!
+        int32_t nt = min(sh_ntouched, n_targets);
+        int32_t* out_t = cand_t + (int64_t)wi * top_k_out;
+        float* out_s = cand_s + (int64_t)wi * top_k_out;
+        for (int32_t k = tid_t; k < top_k_out; k += blockDim.x) { out_t[k] = -1; out_s[k] = 0.0f; }
+
+        for (int32_t i = tid_t; i < nt; i += blockDim.x) {
+            int32_t t_id = s_touched[i];
+            float b1 = __uint_as_float((uint32_t)(s_b1[t_id] >> 32));
+            float b2 = __uint_as_float(s_b2[t_id]);
+            float sc = b1 + 0.65f * (b2 * b2) / (b2 + 2.8f);
+            if (sc >= min_u_score) {
+                s_b2[t_id] = __float_as_uint(sc);
+                atomicAdd(&sh_hist[_score_bucket_log(sc)], 1);
+            } else {
+                s_b2[t_id] = 0u;
+            }
+        }
+        __syncthreads();
+
+        if (tid_t == 0) {
+            int32_t cum = 0, cut_b = 0;
+            for (int b = 63; b >= 0; --b) {
+                cum += sh_hist[b];
+                cut_b = b;
+                if (cum >= top_k_out) break;
+            }
+            sh_cut_bucket = cut_b;
+            sh_nfinal = 0;
+        }
+        __syncthreads();
+
+        int32_t cut_b = sh_cut_bucket;
+        for (int32_t i = tid_t; i < nt; i += blockDim.x) {
+            int32_t t_id = s_touched[i];
+            uint32_t sb = s_b2[t_id];
+            if (sb != 0u) {
+                float sc = __uint_as_float(sb);
+                if (_score_bucket_log(sc) >= cut_b) {
+                    int32_t p = atomicAdd(&sh_nfinal, 1);
+                    if (p < 1024) { sh_fin_tid[p] = t_id; sh_fin_sc[p] = sc; }
+                }
+            }
+        }
+        __syncthreads();
+
+        int32_t k_lim = min(top_k_out, nt);
+        if (sh_nfinal <= 1024) {
+            // Fast path: all finalists fit in shared memory -> exact top-K with deterministic (sc, -tid) tie-break!
+            int32_t nf = sh_nfinal;
+            int32_t kl = min(k_lim, nf);
+            for (int32_t k = 0; k < kl; ++k) {
+                float my_best = 0.0f; int32_t my_tid = 0x7fffffff; int32_t my_i = -1;
+                for (int32_t i = tid_t; i < nf; i += blockDim.x) {
+                    float sc = sh_fin_sc[i]; int32_t t_id = sh_fin_tid[i];
+                    if (sc > my_best || (sc == my_best && sc > 0.0f && t_id < my_tid)) {
+                        my_best = sc; my_tid = t_id; my_i = i;
+                    }
+                }
+                sh_best_sc[tid_t] = my_best; sh_best_tid[tid_t] = my_tid; sh_best_idx[tid_t] = my_i;
+                __syncthreads();
+                for (int stride = 128; stride > 0; stride >>= 1) {
+                    if (tid_t < stride) {
+                        float o_sc = sh_best_sc[tid_t + stride]; int32_t o_t = sh_best_tid[tid_t + stride]; int32_t o_i = sh_best_idx[tid_t + stride];
+                        if (o_sc > sh_best_sc[tid_t] || (o_sc == sh_best_sc[tid_t] && o_sc > 0.0f && o_t < sh_best_tid[tid_t])) {
+                            sh_best_sc[tid_t] = o_sc; sh_best_tid[tid_t] = o_t; sh_best_idx[tid_t] = o_i;
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (sh_best_sc[0] <= 0.0f) break;
+                if (tid_t == 0) {
+                    int32_t wi_f = sh_best_idx[0];
+                    out_t[k] = sh_best_tid[0];
+                    out_s[k] = sh_best_sc[0];
+                    sh_fin_sc[wi_f] = 0.0f;
+                }
+                __syncthreads();
+            }
+        } else {
+            // Exact overflow fallback when >1024 targets share the cutoff bucket: exact iterative scan over s_touched!
+            for (int32_t k = 0; k < k_lim; ++k) {
+                float my_best = 0.0f; int32_t my_tid = 0x7fffffff;
+                for (int32_t i = tid_t; i < nt; i += blockDim.x) {
+                    int32_t t_id = s_touched[i];
+                    uint32_t sb = s_b2[t_id];
+                    if (sb != 0u) {
+                        float sc = __uint_as_float(sb);
+                        if (sc > my_best || (sc == my_best && t_id < my_tid)) { my_best = sc; my_tid = t_id; }
+                    }
+                }
+                sh_best_sc[tid_t] = my_best; sh_best_tid[tid_t] = my_tid;
+                __syncthreads();
+                for (int stride = 128; stride > 0; stride >>= 1) {
+                    if (tid_t < stride) {
+                        float o_sc = sh_best_sc[tid_t + stride]; int32_t o_t = sh_best_tid[tid_t + stride];
+                        if (o_sc > sh_best_sc[tid_t] || (o_sc == sh_best_sc[tid_t] && o_sc > 0.0f && o_t < sh_best_tid[tid_t])) {
+                            sh_best_sc[tid_t] = o_sc; sh_best_tid[tid_t] = o_t;
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (sh_best_sc[0] <= 0.0f) break;
+                if (tid_t == 0) {
+                    int32_t win_t = sh_best_tid[0];
+                    out_t[k] = win_t;
+                    out_s[k] = sh_best_sc[0];
+                    s_b2[win_t] = 0u;
+                }
+                __syncthreads();
+            }
+        }
+
+        // O(nt) clean reset of touched slots!
+        for (int32_t i = tid_t; i < nt; i += blockDim.x) {
+            int32_t t_id = s_touched[i];
+            s_b1[t_id] = 0ULL;
+            s_b2[t_id] = 0u;
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" int parallax_cuda_prefilter_unified(
+    int32_t W,
+    const int32_t* win_q_idx, const int32_t* win_q_off, const int32_t* win_q_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat, const uint8_t* t_bias_flat,
+    const uint8_t* aa2m11,
+    const int64_t* m6_ind,  const uint32_t* m6_t,  const uint16_t* m6_p,
+    const int64_t* m6s_ind, const uint32_t* m6s_t, const uint16_t* m6s_p,
+    const int64_t* m6a_ind, const uint32_t* m6a_t, const uint16_t* m6a_p,
+    const int64_t* m6b_ind, const uint32_t* m6b_t, const uint16_t* m6b_p,
+    const int64_t* d5_ind,  const uint32_t* d5_t,  const uint16_t* d5_p,
+    const int64_t* d5s_ind, const uint32_t* d5s_t, const uint16_t* d5s_p,
+    int32_t n_targets, int32_t top_k_out, int32_t max_df,
+    float min_u_score, int32_t use_aa, int32_t use_3di,
+    int32_t n_ctas,
+    uint64_t* scratch_b1, uint32_t* scratch_b2, int32_t* scratch_touched,
+    int32_t* cand_t, float* cand_s
+) {
+    if (W <= 0 || n_targets <= 0) return 0;
+    prefilter_unified_cuda_kernel<<<n_ctas, 256>>>(
+        W, win_q_idx, win_q_off, win_q_len,
+        q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+        t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, aa2m11,
+        m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p,
+        m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
+        d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
+        n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+        scratch_b1, scratch_b2, scratch_touched, cand_t, cand_s
+    );
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return (int)err;
+    return (int)cudaDeviceSynchronize();
+}

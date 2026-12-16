@@ -1,4 +1,4 @@
-"""PARALLAX v0.5 Continuous 3-Layer Significance & E-Value Engine.
+"""PARALLAX v0.6 Continuous 3-Layer Significance & E-Value Engine.
   Layer 1: Altschul-Gish finite-length edge-corrected area + continuous Bartlett repeat-excess tau_LR(Q)
   Layer 2: Ungated Dirichlet-shrunk pairwise Yu-Altschul & continuous Product-MGF compositional adjustment
   Layer 3: Uniform 2-strand per-hit Q vs rev(T) local null subtraction + Bonferroni union bound
@@ -307,11 +307,17 @@ def solve_joint_product_mgf_ya_batch(
 class EValueCalibrator:
     """Altschul-Gish edge-corrected Gumbel EVD calibrator (robust Gumbel IQR order-statistic estimator)."""
 
-    def __init__(self, lam0: float = 0.89, K0: float = 0.18, fs_pen: float = 4.2, h_entropy: float = BLOSUM62_REL_ENTROPY_NATS):
+    def __init__(
+        self, lam0: float = 0.89, K0: float = 0.18, fs_pen: float = 4.2,
+        h_entropy: float = BLOSUM62_REL_ENTROPY_NATS,
+        lam_rev: float | None = None, K_rev: float | None = None,
+    ):
         self.lam0 = float(lam0)
         self.K0 = float(K0)
         self.fs_pen = float(fs_pen)
         self.h_entropy = float(h_entropy)
+        self.lam_rev = float(lam0 if lam_rev is None else lam_rev)
+        self.K_rev = float(K0 if K_rev is None else K_rev)
 
     def fit_from_null_scores(
         self, null_max_scores: np.ndarray, q_nt_lens: np.ndarray,
@@ -343,9 +349,37 @@ class EValueCalibrator:
         self.K0 = float(K_cur)
         return self
 
+    def fit_rev_pairwise_mle(
+        self, rev_scores_2d: np.ndarray, q_nt_lens: np.ndarray, t_aa_lens: np.ndarray, is_protein: bool = False,
+    ) -> "EValueCalibrator":
+        """Exact untrimmed Gumbel MLE on pairwise (Q, rev(T)) scores for unbiased Layer-3 null medians."""
+        s = np.asarray(rev_scores_2d, dtype=np.float64).ravel()
+        qn = np.repeat(np.asarray(q_nt_lens, dtype=np.float64), len(t_aa_lens))
+        tl = np.tile(np.asarray(t_aa_lens, dtype=np.float64), len(q_nt_lens))
+        step = max(1, len(s) // 6000)
+        while step > 1 and math.gcd(step, len(t_aa_lens)) != 1:
+            step += 1
+        s_sub = s[::step]; q_sub = qn[::step]; t_sub = tl[::step]
+        K_cur = 0.05; best_lam = 0.85
+        for _ in range(5):
+            areas = np.array([
+                edge_corrected_area(float(q_sub[i]), float(t_sub[i]), 1, K_cur, self.h_entropy, is_protein)
+                for i in range(len(s_sub))
+            ], dtype=np.float64)
+            best_ll = -1e30
+            for lam in np.linspace(0.30, 1.50, 121):
+                z = areas * np.exp(-lam * s_sub)
+                K_hat = float(len(s_sub)) / max(1e-30, float(np.sum(z)))
+                ll = float(np.sum(np.log(max(1e-30, K_hat * lam)) + np.log(areas) - lam * s_sub - K_hat * z))
+                if ll > best_ll: best_ll = ll; best_lam = float(lam)
+            K_cur = float(len(s_sub)) / max(1e-30, float(np.sum(areas * np.exp(-best_lam * s_sub))))
+        self.lam_rev = float(best_lam)
+        self.K_rev = float(K_cur)
+        return self
+
     def expected_null_median(self, q_len: float, t_aa_len: float, is_protein: bool = False) -> float:
-        area_pair = edge_corrected_area(float(q_len), float(t_aa_len), 1, self.K0, self.h_entropy, is_protein)
-        return max(0.0, (math.log(max(1e-12, self.K0 * area_pair)) - math.log(math.log(2.0))) / self.lam0)
+        area_pair = edge_corrected_area(float(q_len), float(t_aa_len), 1, self.K_rev, self.h_entropy, is_protein)
+        return max(0.0, (math.log(max(1e-12, self.K_rev * area_pair)) - math.log(math.log(2.0))) / self.lam_rev)
 
     def compute_evalue(
         self, raw_score: float, q_nt_len: int, db_total_aa: int,
@@ -364,13 +398,17 @@ class EValueCalibrator:
         return ev, max(0.0, bitscore)
 
     def to_dict(self) -> dict:
-        return {"lam0": self.lam0, "K0": self.K0, "fs_pen": self.fs_pen, "h_entropy": self.h_entropy}
+        return {
+            "lam0": self.lam0, "K0": self.K0, "fs_pen": self.fs_pen, "h_entropy": self.h_entropy,
+            "lam_rev": self.lam_rev, "K_rev": self.K_rev,
+        }
 
     @classmethod
     def from_dict(cls, d: dict) -> "EValueCalibrator":
         return cls(
             lam0=d["lam0"], K0=d["K0"], fs_pen=d.get("fs_pen", 4.2),
             h_entropy=d.get("h_entropy", BLOSUM62_REL_ENTROPY_NATS),
+            lam_rev=d.get("lam_rev"), K_rev=d.get("K_rev"),
         )
 
 
@@ -494,8 +532,8 @@ def score_survivors_batch_numba(
     lam_3d_ratio: np.ndarray,
     areas_e: np.ndarray,
     areas_j: np.ndarray,
-    lam_e: float, K_e: float, h_e: float,
-    lam_j: float, K_j: float, h_j: float,
+    lam_e: float, K_e: float, h_e: float, lam_re: float, K_re: float,
+    lam_j: float, K_j: float, h_j: float, lam_rj: float, K_rj: float,
     use_joint: bool,
     is_protein: bool,
 ):
@@ -521,8 +559,8 @@ def score_survivors_batch_numba(
         inv_sq = 1.0 / math.sqrt(max(1.0, tau))
         yr = float(lam_ya_ratio[ii])
 
-        ae_pair = edge_corrected_area(q_len_rev, t_len, 1, K_e, h_e, is_protein)
-        mu_re = max(0.0, (math.log(max(1e-12, K_e * ae_pair)) - log_ln2) / lam_e)
+        ae_pair = edge_corrected_area(q_len_rev, t_len, 1, K_re, h_e, is_protein)
+        mu_re = max(0.0, (math.log(max(1e-12, K_re * ae_pair)) - log_ln2) / lam_re)
         sc_e_c = max(0.0, float(sc_evo[k]) - max(0.0, float(rev_evo_s[ii]) - mu_re))
         le_f = min(lam_e * inv_sq, lam_e * yr)
         ex_e = le_f * sc_e_c
@@ -531,8 +569,8 @@ def score_survivors_batch_numba(
 
         if use_joint:
             y3 = float(lam_3d_ratio[ii])
-            aj_pair = edge_corrected_area(q_len_rev, t_len, 1, K_j, h_j, is_protein)
-            mu_rj = max(0.0, (math.log(max(1e-12, K_j * aj_pair)) - log_ln2) / lam_j)
+            aj_pair = edge_corrected_area(q_len_rev, t_len, 1, K_rj, h_j, is_protein)
+            mu_rj = max(0.0, (math.log(max(1e-12, K_rj * aj_pair)) - log_ln2) / lam_rj)
             sc_j_c = max(0.0, float(sc_jnt[k]) - max(0.0, float(rev_jnt_s[ii]) - mu_rj))
             lj_f = min(lam_j * inv_sq, lam_j * min(yr, y3))
             ex_j = lj_f * sc_j_c
