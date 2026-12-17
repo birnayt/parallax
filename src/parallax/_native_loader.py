@@ -1,6 +1,6 @@
 """Shared ABI-checked native library loader for PARALLAX.
 
-Search order for the CPU C++ library (ABI v7):
+Search order for the CPU C++ library (ABI v8):
   1. User-compiled `parallax build-native` binary in `parallax/` (enables local AVX-512 / custom OpenMP).
   2. Precompiled portable binary bundled in the wheel at `parallax/_native/`.
 Stale binaries from older releases (mismatched `parallax_native_abi_version`) are safely skipped.
@@ -11,7 +11,7 @@ import ctypes
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 7
+NATIVE_ABI_VERSION = 8
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None
@@ -54,7 +54,7 @@ def load_native_cpu_lib() -> ctypes.CDLL | None:
             continue
         try:
             cand = ctypes.CDLL(str(p))
-            if check_native_abi(cand) and hasattr(cand, "fsw3_dual_int16_avx512") and hasattr(cand, "prefilter_unified_cpp") and hasattr(cand, "solve_joint_product_mgf_ya_cpp"):
+            if check_native_abi(cand) and hasattr(cand, "fsw3_dual_int16_avx512") and hasattr(cand, "prefilter_unified_cpp") and hasattr(cand, "solve_joint_product_mgf_ya_cpp") and hasattr(cand, "fsw3_dual_fp32_scalar_cpp") and hasattr(cand, "build_block_seed_csr_cpp"):
                 _CACHED_CPU_LIB = cand
                 _CACHED_CPU_PATH = p
                 return cand

@@ -1,301 +1,436 @@
-"""PARALLAX v0.7 Unified Dual-Alphabet Prefilter (4 spaced 6-M11 + 2 5-3Di shapes, uniform 1-hit).
-Runs the exact same mathematical prefilter across all database sizes on CUDA GPU (HBM3 persistent-CTA
-kernel when VRAM permits), C++ OpenMP, or Numba fallback.
+"""PARALLAX v0.8 Unified 1-Hit Dual-Alphabet Prefilter & Transient Per-Block Seed Builder.
+
+Zero persistent 36 B/res CSR storage on disk: builds transient per-block seed CSR tables
+on the fly in parallel C++ (or Numba fallback) directly from mmap'd (t_aa, t_3di), using
+uint32 target positions (zero 65,535-AA clamp) and DB-size-derived seed weights (w_m11, w_3di)
+so large databases never suffer posting-cap blackout.
+
+GPU CUDA, CPU C++, and CPU Numba execute the EXACT same order-independent 2-pass algorithm
+for both blastx (q_stride=3) and blastp (q_stride=1).
 """
 
 from __future__ import annotations
 import ctypes
-from pathlib import Path
+import math
 import numpy as np
-import torch
 from numba import njit, prange
-from .tables import AA_ALPHABET
+
 from .dp import _CUDA_LIB, _ensure_cuda_tables
+from ._native_loader import load_native_cpu_lib as _load_cpu_lib
+
+from .tables import AA_ALPHABET
 
 M11_GROUPS = ["LVIM", "C", "A", "G", "S", "T", "P", "FYW", "EDNQ", "KR", "H"]
 AA2M11 = np.full(22, 11, dtype=np.uint8)
 for _gi, _grp in enumerate(M11_GROUPS):
     for _ch in _grp:
         AA2M11[AA_ALPHABET.index(_ch)] = _gi
+AA_TO_M11 = AA2M11
+N_M11_6 = 11 ** 6          # 1,771,561 exact keys for w_m11 = 6
+N_3DI_5 = 20 ** 5          # 3,200,000 exact keys for w_3di = 5
+
+# Target expected uniform bucket load per seed position (1/16 of baseline 4,096 DF cap)
+_TARGET_SEED_BUCKET_LOAD = 256
 
 
-@njit(cache=True)
-def build_m11_6mer_csr(t_offsets: np.ndarray, t_aa_flat: np.ndarray, aa2m11: np.ndarray, stride: int = 1, pattern: int = 0):
-    """Build CSR index over 11^6 = 1,771,561 Murphy-11 6-mers.
-    pattern: 0='111111' (span 6), 1='1101111' (span 7), 2='1110111' (span 7), 3='11010111' (span 8).
+def choose_block_seed_params(block_total_aa: int) -> tuple[int, int, int, int, int]:
+    """Derive (w_m11, n_m11_keys, w_3di, n_3di_keys, max_df) from a block's residue count.
+
+    Uses one uniform bucket-load rule for both alphabets: pick the smallest integer weight w
+    such that expected uniform postings per seed key n_aa / (|Sigma|^w) <= 256:
+      - M11 (|Sigma|=11, w in [6, 8]): w=6 up to 453.5M AA (exact 11^6 keys),
+        w=7 up to 4.99B AA (2^22 hashed buckets), w=8 above (2^23 hashed buckets).
+      - 3Di (|Sigma|=20, w in [5, 6]): w=5 up to 819.2M AA (exact 20^5 keys),
+        w=6 above (2^23 hashed buckets).
+    `max_df` scales linearly with block size (n_aa // 40_000, floor 4,096, cap 2,000,000).
     """
-    K = 1771561
-    Nt = t_offsets.shape[0] - 1
-    if pattern == 0: o2, o3, o4, o5, span = 2, 3, 4, 5, 6
-    elif pattern == 1: o2, o3, o4, o5, span = 3, 4, 5, 6, 7
-    elif pattern == 2: o2, o3, o4, o5, span = 2, 4, 5, 6, 7
-    else: o2, o3, o4, o5, span = 3, 5, 6, 7, 8
+    n_aa = max(1, int(block_total_aa))
 
-    counts = np.zeros(K, dtype=np.int64)
-    for ti in range(Nt):
-        ts = t_offsets[ti]; te = t_offsets[ti + 1]; L = te - ts
-        if L < span: continue
-        for pos in range(0, L - span + 1, stride):
-            c0 = aa2m11[t_aa_flat[ts + pos]]; c1 = aa2m11[t_aa_flat[ts + pos + 1]]
-            c2 = aa2m11[t_aa_flat[ts + pos + o2]]; c3 = aa2m11[t_aa_flat[ts + pos + o3]]
-            c4 = aa2m11[t_aa_flat[ts + pos + o4]]; c5 = aa2m11[t_aa_flat[ts + pos + o5]]
-            if c0 < 11 and c1 < 11 and c2 < 11 and c3 < 11 and c4 < 11 and c5 < 11:
-                counts[((((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4) * 11 + c5] += 1
-    indptr = np.zeros(K + 1, dtype=np.int64)
-    for k in range(K): indptr[k + 1] = indptr[k] + counts[k]
-    tot = indptr[K]
-    pt = np.empty(tot, dtype=np.uint32)
-    pp = np.empty(tot, dtype=np.uint16)
-    cur = indptr[:-1].copy()
-    for ti in range(Nt):
-        ts = t_offsets[ti]; te = t_offsets[ti + 1]; L = te - ts
-        if L < span: continue
-        for pos in range(0, L - span + 1, stride):
-            c0 = aa2m11[t_aa_flat[ts + pos]]; c1 = aa2m11[t_aa_flat[ts + pos + 1]]
-            c2 = aa2m11[t_aa_flat[ts + pos + o2]]; c3 = aa2m11[t_aa_flat[ts + pos + o3]]
-            c4 = aa2m11[t_aa_flat[ts + pos + o4]]; c5 = aa2m11[t_aa_flat[ts + pos + o5]]
-            if c0 < 11 and c1 < 11 and c2 < 11 and c3 < 11 and c4 < 11 and c5 < 11:
-                k = ((((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4) * 11 + c5
-                idx = cur[k]; pt[idx] = ti; pp[idx] = pos if pos < 65535 else 65535; cur[k] = idx + 1
-    return indptr, pt, pp
+    w_m11 = 6
+    while w_m11 < 8 and n_aa > _TARGET_SEED_BUCKET_LOAD * (11 ** w_m11):
+        w_m11 += 1
+    n_m11_keys = N_M11_6 if w_m11 == 6 else (1 << (22 if w_m11 == 7 else 23))
+
+    w_3di = 5
+    while w_3di < 6 and n_aa > _TARGET_SEED_BUCKET_LOAD * (20 ** w_3di):
+        w_3di += 1
+    n_3di_keys = N_3DI_5 if w_3di == 5 else (1 << 23)
+
+    max_df = min(2_000_000, max(4096, n_aa // 40_000))
+    return w_m11, n_m11_keys, w_3di, n_3di_keys, max_df
+
+
+_M11_OFFS = np.array([
+    [0, 1, 2, 3, 4, 5, 6, 7],
+    [0, 1, 3, 4, 5, 6, 7, 8],
+    [0, 1, 2, 4, 5, 6, 7, 8],
+    [0, 1, 3, 5, 6, 7, 8, 9],
+], dtype=np.int32)
+
+_T3D_OFFS = np.array([
+    [0, 1, 2, 3, 4, 5],
+    [0, 1, 3, 4, 5, 6],
+], dtype=np.int32)
 
 
 @njit(cache=True)
-def build_5mer_3di_csr_numba(t_offsets: np.ndarray, seq_flat: np.ndarray, stride: int = 1, spaced: bool = False):
-    """Build CSR index over 20^5 = 3,200,000 3Di 5-mers (contiguous 11111 or spaced 110111)."""
-    K = 3200000
-    Nt = t_offsets.shape[0] - 1
-    span = 6 if spaced else 5
-    counts = np.zeros(K, dtype=np.int64)
-    for ti in range(Nt):
-        ts = t_offsets[ti]; te = t_offsets[ti + 1]; L = te - ts
-        if L < span: continue
-        for pos in range(0, L - span + 1, stride):
-            s0 = seq_flat[ts + pos]; s1 = seq_flat[ts + pos + 1]
-            if spaced:
-                s2 = seq_flat[ts + pos + 3]; s3 = seq_flat[ts + pos + 4]; s4 = seq_flat[ts + pos + 5]
-            else:
-                s2 = seq_flat[ts + pos + 2]; s3 = seq_flat[ts + pos + 3]; s4 = seq_flat[ts + pos + 4]
-            if s0 < 20 and s1 < 20 and s2 < 20 and s3 < 20 and s4 < 20:
-                counts[(((s0 * 20 + s1) * 20 + s2) * 20 + s3) * 20 + s4] += 1
-    indptr = np.zeros(K + 1, dtype=np.int64)
-    for k in range(K): indptr[k + 1] = indptr[k] + counts[k]
-    tot = indptr[K]
-    pt = np.empty(tot, dtype=np.uint32)
-    pp = np.empty(tot, dtype=np.uint16)
-    cur = indptr[:-1].copy()
-    for ti in range(Nt):
-        ts = t_offsets[ti]; te = t_offsets[ti + 1]; L = te - ts
-        if L < span: continue
-        for pos in range(0, L - span + 1, stride):
-            s0 = seq_flat[ts + pos]; s1 = seq_flat[ts + pos + 1]
-            if spaced:
-                s2 = seq_flat[ts + pos + 3]; s3 = seq_flat[ts + pos + 4]; s4 = seq_flat[ts + pos + 5]
-            else:
-                s2 = seq_flat[ts + pos + 2]; s3 = seq_flat[ts + pos + 3]; s4 = seq_flat[ts + pos + 4]
-            if s0 < 20 and s1 < 20 and s2 < 20 and s3 < 20 and s4 < 20:
-                k = (((s0 * 20 + s1) * 20 + s2) * 20 + s3) * 20 + s4
-                idx = cur[k]; pt[idx] = ti; pp[idx] = pos if pos < 65535 else 65535; cur[k] = idx + 1
-    return indptr, pt, pp
+def _hash_seed_u64_nb(x, n_keys):
+    x = np.uint64(x) + np.uint64(0x9e3779b97f4a7c15)
+    x = (x ^ (x >> np.uint64(30))) * np.uint64(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94d049bb133111eb)
+    x = x ^ (x >> np.uint64(31))
+    return np.int32(x % np.uint64(n_keys))
 
 
 @njit(cache=True)
-def _ungapped_diag_dual(
-    q_aa, q_3d, q_al, q_bi, q_len, q_pos, t_aa, t_3d, t_bi, has_tb, t_len, t_pos, b62, m3di,
-) -> float:
-    ble = 0.0; sce = 0.0; blj = 0.0; scj = 0.0
+def _seed_key_aa_nb(aa, aa2m11, pos, length, step, tbl, w_m11, n_m11_keys, m11_offs):
+    span = int(m11_offs[tbl, w_m11 - 1]) * step
+    if pos + span >= length:
+        return np.int32(-1)
+    key = np.uint64(0)
+    for c in range(w_m11):
+        a = int(aa[pos + int(m11_offs[tbl, c]) * step])
+        if a >= 20:
+            return np.int32(-1)
+        key = key * np.uint64(11) + np.uint64(aa2m11[a])
+    if w_m11 == 6 and n_m11_keys == 1771561:
+        return np.int32(key)
+    return _hash_seed_u64_nb(key ^ (np.uint64(tbl) * np.uint64(0x517cc1b727220a95)), n_m11_keys)
+
+
+@njit(cache=True)
+def _seed_key_3di_nb(aa, s3d, pos, length, step, tbl, w_3di, n_3di_keys, t3d_offs):
+    t3 = tbl - 4
+    span = int(t3d_offs[t3, w_3di - 1]) * step
+    if pos + span >= length:
+        return np.int32(-1)
+    key = np.uint64(0)
+    for c in range(w_3di):
+        p = pos + int(t3d_offs[t3, c]) * step
+        if int(aa[p]) >= 20:
+            return np.int32(-1)
+        key = key * np.uint64(20) + np.uint64(s3d[p])
+    if w_3di == 5 and n_3di_keys == 3200000:
+        return np.int32(key)
+    return _hash_seed_u64_nb(key ^ (np.uint64(tbl) * np.uint64(0x9e3779b97f4a7c15)), n_3di_keys)
+
+
+@njit(cache=True)
+def _build_single_table_numba(
+    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs
+):
+    n_t = t_offsets.shape[0] - 1
+    n_keys = n_m11_keys if tbl < 4 else n_3di_keys
+    cnt = np.zeros(n_keys, dtype=np.int64)
+    st = stride if stride >= 1 else 1
+    for ti in range(n_t):
+        ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
+        aa = t_aa[ts:te]; s3 = t_3di[ts:te]
+        for pos in range(0, Lt, st):
+            k = (
+                _seed_key_aa_nb(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys, m11_offs)
+                if tbl < 4 else
+                _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
+            )
+            if k >= 0:
+                cnt[k] += 1
+    ind = np.empty(n_keys + 1, dtype=np.int64)
+    ind[0] = 0
+    for i in range(n_keys):
+        ind[i + 1] = ind[i] + cnt[i]
+    tot = int(ind[n_keys])
+    pt = np.empty(tot, dtype=np.uint32)
+    pp = np.empty(tot, dtype=np.uint32)
+    cur = ind[:-1].copy()
+    for ti in range(n_t):
+        ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
+        aa = t_aa[ts:te]; s3 = t_3di[ts:te]
+        for pos in range(0, Lt, st):
+            k = (
+                _seed_key_aa_nb(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys, m11_offs)
+                if tbl < 4 else
+                _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
+            )
+            if k >= 0:
+                idx = cur[k]; pt[idx] = ti; pp[idx] = pos; cur[k] = idx + 1
+    return ind, pt, pp
+
+
+# Backward-compatible helpers (used by legacy tests & v1 index code paths)
+def build_m11_6mer_csr(t_offsets, t_aa, aa2m11=AA_TO_M11, stride: int = 1, pattern: int = 0):
+    return _build_single_table_numba(
+        t_offsets, t_aa, np.empty_like(t_aa), aa2m11, int(pattern), 6, N_M11_6, 5, N_3DI_5, int(stride), _M11_OFFS, _T3D_OFFS
+    )
+
+build_6mer_m11_csr_numba = build_m11_6mer_csr
+
+
+def build_5mer_3di_csr_numba(t_offsets, t_3di, stride: int = 1, spaced: bool = False):
+    aa_valid = np.zeros_like(t_3di, dtype=np.uint8)
+    tbl = 5 if spaced else 4
+    return _build_single_table_numba(
+        t_offsets, aa_valid, t_3di, AA_TO_M11, tbl, 6, N_M11_6, 5, N_3DI_5, int(stride), _M11_OFFS, _T3D_OFFS
+    )
+
+
+@njit(cache=True)
+def _ungapped_diag_dual_numba(q_aa, q_3d, q_al, q_bi, q_len, q_pos, q_step, t_aa, t_3d, t_bi, has_tb, t_len, t_pos, b62, m3di):
+    ble = np.float32(0.0); sce = np.float32(0.0); blj = np.float32(0.0); scj = np.float32(0.0)
     qi = q_pos; tj = t_pos
     while qi >= 0 and tj >= 0:
         qa = int(q_aa[qi]); ta = int(t_aa[tj])
         if qa >= 20 or ta >= 20:
-            se = -2.0; sj = -2.0
+            se = np.float32(-2.0); sj = np.float32(-2.0)
         else:
-            se = float(b62[qa, ta]); al = float(q_al[qi])
+            se = b62[ta, qa]; al = q_al[qi]
             if al > 0.0:
-                bv = (0.5 * (float(q_bi[qi]) + float(t_bi[tj]) * 0.02)) if has_tb else float(q_bi[qi])
-                sj = (1.0 - al) * se + al * (float(m3di[int(q_3d[qi]), int(t_3d[tj])]) - bv)
+                bv = np.float32(0.5) * (q_bi[qi] + np.float32(t_bi[tj]) * np.float32(0.02)) if has_tb else q_bi[qi]
+                sj = (np.float32(1.0) - al) * se + al * (m3di[int(q_3d[qi]), int(t_3d[tj])] - bv)
             else:
                 sj = se
         sce += se; scj += sj
         if sce > ble: ble = sce
         if scj > blj: blj = scj
-        if (ble - sce > 5.5) and (blj - scj > 5.5): break
-        qi -= 3; tj -= 1
-    bre = 0.0; sce = 0.0; brj = 0.0; scj = 0.0
-    qi = q_pos + 3; tj = t_pos + 1
+        if sce < ble - np.float32(5.5) and scj < blj - np.float32(5.5):
+            break
+        qi -= q_step; tj -= 1
+    bre = np.float32(0.0); brj = np.float32(0.0); sce = np.float32(0.0); scj = np.float32(0.0)
+    qi = q_pos + q_step; tj = t_pos + 1
     while qi < q_len and tj < t_len:
         qa = int(q_aa[qi]); ta = int(t_aa[tj])
         if qa >= 20 or ta >= 20:
-            se = -2.0; sj = -2.0
+            se = np.float32(-2.0); sj = np.float32(-2.0)
         else:
-            se = float(b62[qa, ta]); al = float(q_al[qi])
+            se = b62[ta, qa]; al = q_al[qi]
             if al > 0.0:
-                bv = (0.5 * (float(q_bi[qi]) + float(t_bi[tj]) * 0.02)) if has_tb else float(q_bi[qi])
-                sj = (1.0 - al) * se + al * (float(m3di[int(q_3d[qi]), int(t_3d[tj])]) - bv)
+                bv = np.float32(0.5) * (q_bi[qi] + np.float32(t_bi[tj]) * np.float32(0.02)) if has_tb else q_bi[qi]
+                sj = (np.float32(1.0) - al) * se + al * (m3di[int(q_3d[qi]), int(t_3d[tj])] - bv)
             else:
                 sj = se
         sce += se; scj += sj
         if sce > bre: bre = sce
         if scj > brj: brj = scj
-        if (bre - sce > 5.5) and (brj - scj > 5.5): break
-        qi += 3; tj += 1
-    ue = ble + bre; uj = blj + brj
-    return ue if ue > uj else uj
+        if sce < bre - np.float32(5.5) and scj < brj - np.float32(5.5):
+            break
+        qi += q_step; tj += 1
+    te = ble + bre; tjs = blj + brj
+    return te if te > tjs else tjs
 
 
 @njit(cache=True)
-def _eval_key_numba(t_i: int, pos: int, q_aa_w, q_3d_w, aa2m11) -> int:
-    if t_i == 0:
-        c0 = int(aa2m11[q_aa_w[pos]]); c1 = int(aa2m11[q_aa_w[pos + 3]]); c2 = int(aa2m11[q_aa_w[pos + 6]])
-        c3 = int(aa2m11[q_aa_w[pos + 9]]); c4 = int(aa2m11[q_aa_w[pos + 12]]); c5 = int(aa2m11[q_aa_w[pos + 15]])
-        if c0 < 11 and c1 < 11 and c2 < 11 and c3 < 11 and c4 < 11 and c5 < 11:
-            return ((((c0 * 11 + c1) * 11 + c2) * 11 + c3) * 11 + c4) * 11 + c5
-    elif t_i == 1:
-        c0 = int(aa2m11[q_aa_w[pos]]); c1 = int(aa2m11[q_aa_w[pos + 3]]); c3 = int(aa2m11[q_aa_w[pos + 9]])
-        c4 = int(aa2m11[q_aa_w[pos + 12]]); c5 = int(aa2m11[q_aa_w[pos + 15]]); c6 = int(aa2m11[q_aa_w[pos + 18]])
-        if c0 < 11 and c1 < 11 and c3 < 11 and c4 < 11 and c5 < 11 and c6 < 11:
-            return ((((c0 * 11 + c1) * 11 + c3) * 11 + c4) * 11 + c5) * 11 + c6
-    elif t_i == 2:
-        c0 = int(aa2m11[q_aa_w[pos]]); c1 = int(aa2m11[q_aa_w[pos + 3]]); c2 = int(aa2m11[q_aa_w[pos + 6]])
-        c4 = int(aa2m11[q_aa_w[pos + 12]]); c5 = int(aa2m11[q_aa_w[pos + 15]]); c6 = int(aa2m11[q_aa_w[pos + 18]])
-        if c0 < 11 and c1 < 11 and c2 < 11 and c4 < 11 and c5 < 11 and c6 < 11:
-            return ((((c0 * 11 + c1) * 11 + c2) * 11 + c4) * 11 + c5) * 11 + c6
-    elif t_i == 3:
-        c0 = int(aa2m11[q_aa_w[pos]]); c1 = int(aa2m11[q_aa_w[pos + 3]]); c3 = int(aa2m11[q_aa_w[pos + 9]])
-        c5 = int(aa2m11[q_aa_w[pos + 15]]); c6 = int(aa2m11[q_aa_w[pos + 18]]); c7 = int(aa2m11[q_aa_w[pos + 21]])
-        if c0 < 11 and c1 < 11 and c3 < 11 and c5 < 11 and c6 < 11 and c7 < 11:
-            return ((((c0 * 11 + c1) * 11 + c3) * 11 + c5) * 11 + c6) * 11 + c7
-    elif t_i == 4:
-        if q_aa_w[pos] < 20 and q_aa_w[pos + 3] < 20 and q_aa_w[pos + 6] < 20 and q_aa_w[pos + 9] < 20 and q_aa_w[pos + 12] < 20:
-            return ((((int(q_3d_w[pos]) * 20 + int(q_3d_w[pos + 3])) * 20 + int(q_3d_w[pos + 6])) * 20 + int(q_3d_w[pos + 9])) * 20 + int(q_3d_w[pos + 12]))
-    else:
-        if q_aa_w[pos] < 20 and q_aa_w[pos + 3] < 20 and q_aa_w[pos + 9] < 20 and q_aa_w[pos + 12] < 20 and q_aa_w[pos + 15] < 20:
-            return ((((int(q_3d_w[pos]) * 20 + int(q_3d_w[pos + 3])) * 20 + int(q_3d_w[pos + 9])) * 20 + int(q_3d_w[pos + 12])) * 20 + int(q_3d_w[pos + 15]))
-    return -1
-
-
-@njit(cache=True)
-def _scan_table_numba(
-    pass_id: int, t_i: int, max_pos: int, indp, pt, pp, max_df: int,
-    q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len: int,
-    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb: bool, b62, m3di, aa2m11,
-    seen, b1_sc, b1_dg, b2_sc, touched, n_t: int,
-) -> int:
-    for pos in range(max_pos):
-        key = _eval_key_numba(t_i, pos, q_aa_w, q_3d_w, aa2m11)
-        if key < 0: continue
-        ls = indp[key]; le = indp[key + 1]; df = le - ls
-        if df <= 0 or df > max_df: continue
-        q_aa_pos = pos // 3
-        for idx in range(ls, le):
-            tid = int(pt[idx]); tpos = int(pp[idx]); diag = q_aa_pos - tpos
-            if pass_id == 0:
-                ts = t_offsets[tid]; te = t_offsets[tid + 1]
-                u = _ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
-                                        t_aa_flat[ts:te], t_3di_flat[ts:te], t_bias_flat[ts:te] if has_tb else t_bias_flat,
-                                        has_tb, te - ts, tpos, b62, m3di)
-                if u >= 2.0:
-                    if seen[tid] == 0:
-                        seen[tid] = 1; b1_sc[tid] = u; b1_dg[tid] = diag; touched[n_t] = tid; n_t += 1
-                    elif u > b1_sc[tid] or (u == b1_sc[tid] and diag > b1_dg[tid]):
-                        b1_sc[tid] = u; b1_dg[tid] = diag
-            else:
-                if seen[tid] == 0: continue
-                dd = abs(diag - b1_dg[tid])
-                if dd <= 3 or dd > 60: continue
-                ts = t_offsets[tid]; te = t_offsets[tid + 1]
-                u = _ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
-                                        t_aa_flat[ts:te], t_3di_flat[ts:te], t_bias_flat[ts:te] if has_tb else t_bias_flat,
-                                        has_tb, te - ts, tpos, b62, m3di)
-                if u >= 2.0 and u > b2_sc[tid]:
-                    b2_sc[tid] = u
+def _scan_list_pass0_numba(
+    ls, le, pt_arr, pp_arr, q_aa_pos, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_step,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di,
+    b1_sc, b1_dg, seen, touched, n_t,
+):
+    for p_idx in range(ls, le):
+        tid = int(pt_arr[p_idx]); tpos = int(pp_arr[p_idx])
+        diag = q_aa_pos - tpos
+        ts = int(t_offsets[tid]); te = int(t_offsets[tid + 1])
+        u = _ungapped_diag_dual_numba(
+            q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_step,
+            t_aa_flat[ts:te], t_3di_flat[ts:te],
+            t_bias_flat[ts:te] if has_tb else t_bias_flat, has_tb, te - ts, tpos, b62, m3di,
+        )
+        if u < np.float32(2.0):
+            continue
+        if seen[tid] == 0:
+            seen[tid] = 1; touched[n_t] = tid; n_t += 1
+            b1_sc[tid] = u; b1_dg[tid] = diag
+        elif u > b1_sc[tid] or (u == b1_sc[tid] and diag > b1_dg[tid]):
+            b1_sc[tid] = u; b1_dg[tid] = diag
     return n_t
+
+
+@njit(cache=True)
+def _scan_list_pass1_numba(
+    ls, le, pt_arr, pp_arr, q_aa_pos, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_step,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di,
+    b1_sc, b1_dg, b2_sc, seen,
+):
+    for p_idx in range(ls, le):
+        tid = int(pt_arr[p_idx])
+        if seen[tid] == 0 or b1_sc[tid] < np.float32(2.8):
+            continue
+        tpos = int(pp_arr[p_idx])
+        diag = q_aa_pos - tpos
+        dd = abs(diag - int(b1_dg[tid]))
+        if dd <= 3 or dd > 60:
+            continue
+        ts = int(t_offsets[tid]); te = int(t_offsets[tid + 1])
+        u = _ungapped_diag_dual_numba(
+            q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_step,
+            t_aa_flat[ts:te], t_3di_flat[ts:te],
+            t_bias_flat[ts:te] if has_tb else t_bias_flat, has_tb, te - ts, tpos, b62, m3di,
+        )
+        if u >= np.float32(2.0) and u > b2_sc[tid]:
+            b2_sc[tid] = u
 
 
 @njit(parallel=True, cache=True)
 def prefilter_unified_numba(
     win_q_idx, win_q_off, win_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat,
-    b62, m3di, aa2m11,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
     m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
     d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
-    n_targets: int, top_k_out: int, max_df: int, min_u_score: float,
-    use_aa: bool, use_3di: bool,
+    n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+    w_m11=6, n_m11_keys=1771561, w_3di=5, n_3di_keys=3200000, q_stride=3, m11_offs=_M11_OFFS, t3d_offs=_T3D_OFFS,
 ):
     W = win_q_idx.shape[0]
     cand_t = np.full((W, top_k_out), -1, dtype=np.int32)
     cand_s = np.zeros((W, top_k_out), dtype=np.float32)
-    has_tb = t_bias_flat.shape[0] == t_aa_flat.shape[0]
+    has_tb = t_bias_flat.shape[0] == t_3di_flat.shape[0]
+    qs_step = 1 if q_stride == 1 else 3
 
     for wi in prange(W):
-        qi = win_q_idx[wi]; q_off = win_q_off[wi]; q_len = win_q_len[wi]
-        qs = q_offsets[qi] + q_off
-        q_aa_w = q_aa_flat[qs : qs + q_len]; q_3d_w = q_3di_flat[qs : qs + q_len]
-        q_al_w = q_alpha_flat[qs : qs + q_len]; q_bi_w = q_bias_flat[qs : qs + q_len]
+        qi = int(win_q_idx[wi]); qs = int(q_offsets[qi]) + int(win_q_off[wi]); q_len = int(win_q_len[wi])
+        q_aa_w = q_aa_flat[qs:qs + q_len]; q_3d_w = q_3di_flat[qs:qs + q_len]
+        q_al_w = q_alpha_flat[qs:qs + q_len]; q_bi_w = q_bias_flat[qs:qs + q_len]
 
         b1_sc = np.zeros(n_targets, dtype=np.float32); b2_sc = np.zeros(n_targets, dtype=np.float32)
         b1_dg = np.zeros(n_targets, dtype=np.int32); seen = np.zeros(n_targets, dtype=np.uint8)
         touched = np.empty(n_targets, dtype=np.int32); n_t = 0
 
-        for pass_id in range(2):
-            if pass_id == 1 and n_t == 0: break
+        for pass_i in range(2):
             if use_aa:
-                if q_len - 15 > 0:
-                    n_t = _scan_table_numba(pass_id, 0, q_len - 15, m6_ind, m6_t, m6_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
-                if q_len - 18 > 0:
-                    n_t = _scan_table_numba(pass_id, 1, q_len - 18, m6s_ind, m6s_t, m6s_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
-                    n_t = _scan_table_numba(pass_id, 2, q_len - 18, m6a_ind, m6a_t, m6a_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
-                if q_len - 21 > 0:
-                    n_t = _scan_table_numba(pass_id, 3, q_len - 21, m6b_ind, m6b_t, m6b_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
+                for pos in range(q_len):
+                    q_aa_pos = pos if qs_step == 1 else (pos // 3)
+                    for tbl in range(4):
+                        key = _seed_key_aa_nb(q_aa_w, aa2m11, pos, q_len, qs_step, tbl, w_m11, n_m11_keys, m11_offs)
+                        if key < 0: continue
+                        if tbl == 0: ls, le, pt_a, pp_a = int(m6_ind[key]), int(m6_ind[key + 1]), m6_t, m6_p
+                        elif tbl == 1: ls, le, pt_a, pp_a = int(m6s_ind[key]), int(m6s_ind[key + 1]), m6s_t, m6s_p
+                        elif tbl == 2: ls, le, pt_a, pp_a = int(m6a_ind[key]), int(m6a_ind[key + 1]), m6a_t, m6a_p
+                        else: ls, le, pt_a, pp_a = int(m6b_ind[key]), int(m6b_ind[key + 1]), m6b_t, m6b_p
+                        df = le - ls
+                        if df <= 0 or df > max_df: continue
+                        if pass_i == 0:
+                            n_t = _scan_list_pass0_numba(ls, le, pt_a, pp_a, q_aa_pos, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
+                                                         t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, b1_sc, b1_dg, seen, touched, n_t)
+                        else:
+                            _scan_list_pass1_numba(ls, le, pt_a, pp_a, q_aa_pos, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
+                                                   t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, b1_sc, b1_dg, b2_sc, seen)
             if use_3di:
-                if q_len - 12 > 0:
-                    n_t = _scan_table_numba(pass_id, 4, q_len - 12, d5_ind, d5_t, d5_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
-                if q_len - 15 > 0:
-                    n_t = _scan_table_numba(pass_id, 5, q_len - 15, d5s_ind, d5s_t, d5s_p, max_df, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, aa2m11, seen, b1_sc, b1_dg, b2_sc, touched, n_t)
+                for pos in range(q_len):
+                    q_aa_pos = pos if qs_step == 1 else (pos // 3)
+                    for tbl in range(4, 6):
+                        key = _seed_key_3di_nb(q_aa_w, q_3d_w, pos, q_len, qs_step, tbl, w_3di, n_3di_keys, t3d_offs)
+                        if key < 0: continue
+                        if tbl == 4: ls, le, pt_a, pp_a = int(d5_ind[key]), int(d5_ind[key + 1]), d5_t, d5_p
+                        else: ls, le, pt_a, pp_a = int(d5s_ind[key]), int(d5s_ind[key + 1]), d5s_t, d5s_p
+                        df = le - ls
+                        if df <= 0 or df > max_df: continue
+                        if pass_i == 0:
+                            n_t = _scan_list_pass0_numba(ls, le, pt_a, pp_a, q_aa_pos, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
+                                                         t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, b1_sc, b1_dg, seen, touched, n_t)
+                        else:
+                            _scan_list_pass1_numba(ls, le, pt_a, pp_a, q_aa_pos, q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
+                                                   t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, has_tb, b62, m3di, b1_sc, b1_dg, b2_sc, seen)
 
-        scores_t = np.zeros(n_t, dtype=np.float32)
+        if n_t == 0: continue
+        scores_t = np.empty(n_t, dtype=np.float32)
         for i in range(n_t):
-            tid = touched[i]; b2 = float(b2_sc[tid])
-            sc = float(b1_sc[tid]) + 0.65 * (b2 * b2) / (b2 + 2.8)
-            scores_t[i] = sc if sc >= min_u_score else 0.0
-        kl = top_k_out if top_k_out < n_t else n_t
-        for k in range(kl):
-            best_s = 0.0; best_t = 2147483647; best_i = -1
+            tid = touched[i]; b2 = b2_sc[tid]
+            scores_t[i] = b1_sc[tid] + np.float32(0.65) * (b2 * b2) / (b2 + np.float32(2.8))
+        k_out = top_k_out if n_t >= top_k_out else n_t
+        for k in range(k_out):
+            best_i = -1; best_s = np.float32(min_u_score) - np.float32(1e-6); best_t = 2147483647
             for i in range(n_t):
-                sc = float(scores_t[i]); tid = int(touched[i])
-                if sc > best_s or (sc == best_s and sc > 0.0 and tid < best_t):
-                    best_s = sc; best_t = tid; best_i = i
-            if best_i < 0: break
-            cand_t[wi, k] = best_t; cand_s[wi, k] = best_s; scores_t[best_i] = 0.0
+                sc = scores_t[i]; tid = int(touched[i])
+                if sc > best_s or (sc == best_s and tid < best_t):
+                    best_s = sc; best_i = i; best_t = tid
+            if best_i < 0 or best_s < np.float32(min_u_score): break
+            cand_t[wi, k] = best_t; cand_s[wi, k] = best_s; scores_t[best_i] = np.float32(0.0)
     return cand_t, cand_s
 
-from ._native_loader import load_native_cpu_lib as _load_cpu_lib
 
 _FAST_PREF_LIB = None
 _lib = _load_cpu_lib()
 if _lib is not None:
     try:
-        if hasattr(_lib, "prefilter_unified_cpp"):
+        if hasattr(_lib, "prefilter_unified_cpp") and hasattr(_lib, "build_block_seed_csr_cpp"):
+            _lib.build_block_seed_csr_cpp.argtypes = [
+                ctypes.c_int32,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                ctypes.c_int32, ctypes.c_int32,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ]
+            _lib.build_block_seed_csr_cpp.restype = ctypes.c_int64
             _lib.prefilter_unified_cpp.argtypes = (
                 [ctypes.c_int32] + [ctypes.c_void_p] * 33
                 + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_int32]
+                + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
                 + [ctypes.c_void_p, ctypes.c_void_p]
             )
             _lib.prefilter_unified_cpp.restype = None
             _FAST_PREF_LIB = _lib
-    except OSError:
+    except (OSError, AttributeError):
         _FAST_PREF_LIB = None
 
 _HAS_CUDA_PREF = False
 if _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_prefilter_unified"):
     _CUDA_LIB.parallax_cuda_prefilter_unified.argtypes = (
         [ctypes.c_int32] + [ctypes.c_void_p] * 31
-        + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+        + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_int32]
+        + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+        + [ctypes.c_int32]
         + [ctypes.c_void_p] * 5
     )
     _CUDA_LIB.parallax_cuda_prefilter_unified.restype = ctypes.c_int
     _HAS_CUDA_PREF = True
+
+
+def build_block_seed_csr(
+    t_offsets: np.ndarray, t_aa: np.ndarray, t_3di: np.ndarray,
+    block_total_aa: int | None = None, stride: int = 1,
+    seed_params: tuple[int, int, int, int, int] | None = None,
+) -> dict:
+    """Build transient 6-table CSR seed index for a DB block in parallel C++ (~1.5 s for 207M AA) or Numba."""
+    n_targets = len(t_offsets) - 1
+    tot_aa = int(t_offsets[-1]) if block_total_aa is None else int(block_total_aa)
+    if seed_params is None:
+        w_m11, n_m11_keys, w_3di, n_3di_keys, max_df = choose_block_seed_params(tot_aa)
+    else:
+        w_m11, n_m11_keys, w_3di, n_3di_keys, max_df = seed_params
+
+    to_c = np.ascontiguousarray(t_offsets, dtype=np.int64)
+    ta_c = np.ascontiguousarray(t_aa, dtype=np.uint8)
+    t3_c = np.ascontiguousarray(t_3di, dtype=np.uint8)
+    m11_c = np.ascontiguousarray(AA_TO_M11, dtype=np.uint8)
+
+    names = ("m6", "m6s", "m6a", "m6b", "d5", "d5s")
+    out = {
+        "w_m11": w_m11, "n_m11_keys": n_m11_keys,
+        "w_3di": w_3di, "n_3di_keys": n_3di_keys, "max_df": max_df,
+    }
+    for tbl_i, nm in enumerate(names):
+        n_keys = n_m11_keys if tbl_i < 4 else n_3di_keys
+        if _FAST_PREF_LIB is not None:
+            ind = np.empty(n_keys + 1, dtype=np.int64)
+            tot = int(_FAST_PREF_LIB.build_block_seed_csr_cpp(
+                int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
+                int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), 0,
+                ind.ctypes.data, 0, 0,
+            ))
+            pt = np.empty(tot, dtype=np.uint32)
+            pp = np.empty(tot, dtype=np.uint32)
+            if tot > 0:
+                _FAST_PREF_LIB.build_block_seed_csr_cpp(
+                    int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
+                    int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), 1,
+                    ind.ctypes.data, pt.ctypes.data, pp.ctypes.data,
+                )
+        else:
+            ind, pt, pp = _build_single_table_numba(
+                to_c, ta_c, t3_c, m11_c, int(tbl_i), int(w_m11), int(n_m11_keys),
+                int(w_3di), int(n_3di_keys), int(stride), _M11_OFFS, _T3D_OFFS,
+            )
+        out[f"{nm}_ind"] = ind
+        out[f"{nm}_t"] = pt
+        out[f"{nm}_p"] = pp
+    return out
 
 
 def prefilter_unified_cuda(
@@ -304,34 +439,39 @@ def prefilter_unified_cuda(
     rvq_cb, b62, m3di,
     n_targets: int, top_k_out: int, max_df: int, min_u_score: float,
     use_aa: bool, use_3di: bool,
+    w_m11: int = 6, n_m11_keys: int = N_M11_6, w_3di: int = 5, n_3di_keys: int = N_3DI_5,
+    q_stride: int = 3,
 ):
-    W = int(win_q_idx.shape[0])
-    if W == 0 or n_targets == 0:
+    """GPU persistent-CTA unified dual-alphabet prefilter (exact parity with C++ & Numba, multi-GPU safe!)."""
+    import torch
+    W = len(win_q_idx)
+    if W == 0 or n_targets <= 0:
         return np.full((W, top_k_out), -1, dtype=np.int32), np.zeros((W, top_k_out), dtype=np.float32)
-    _ensure_cuda_tables(rvq_cb, b62, m3di)
+
     dev = q_gpu["q_aa"].device
+    torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
+    _ensure_cuda_tables(rvq_cb, b62, m3di, device=dev)
+
     wq_t = torch.from_numpy(np.ascontiguousarray(win_q_idx, dtype=np.int32)).to(dev, non_blocking=True)
     wo_t = torch.from_numpy(np.ascontiguousarray(win_q_off, dtype=np.int32)).to(dev, non_blocking=True)
     wl_t = torch.from_numpy(np.ascontiguousarray(win_q_len, dtype=np.int32)).to(dev, non_blocking=True)
-    a11_t = csr_gpu["aa2m11"]
 
-    # Direct-indexed 100% lossless per-CTA scratch (16 B/target/CTA), sized cleanly to available VRAM!
     free_b, _ = torch.cuda.mem_get_info(dev)
-    max_ctas_mem = max(1, int(max(1, free_b // 4) // max(1, n_targets * 16)))
-    n_ctas = min(W, min(264, max_ctas_mem))
-    sc_b1 = torch.zeros((n_ctas, n_targets), dtype=torch.int64, device=dev)
-    sc_b2 = torch.zeros((n_ctas, n_targets), dtype=torch.int32, device=dev)
-    sc_tch = torch.empty((n_ctas, n_targets), dtype=torch.int32, device=dev)
-    out_t = torch.full((W, top_k_out), -1, dtype=torch.int32, device=dev)
-    out_s = torch.zeros((W, top_k_out), dtype=torch.float32, device=dev)
+    max_ctas_mem = max(1, int((free_b // 4) // max(1, int(n_targets) * 16)))
+    n_ctas = min(W, 264, max_ctas_mem)
+    b1_scr = torch.zeros((n_ctas, n_targets), dtype=torch.int64, device=dev)
+    b2_scr = torch.zeros((n_ctas, n_targets), dtype=torch.int32, device=dev)
+    tch_scr = torch.empty((n_ctas, n_targets), dtype=torch.int32, device=dev)
+    cand_t_g = torch.empty((W, top_k_out), dtype=torch.int32, device=dev)
+    cand_s_g = torch.empty((W, top_k_out), dtype=torch.float32, device=dev)
 
-    tb_ptr = t_gpu["t_bias"].data_ptr() if t_gpu.get("t_bias") is not None else 0
-    err = _CUDA_LIB.parallax_cuda_prefilter_unified(
-        W, wq_t.data_ptr(), wo_t.data_ptr(), wl_t.data_ptr(),
+    tb_ptr = t_gpu["t_bias"].data_ptr() if (t_gpu["t_bias"] is not None and t_gpu["t_bias"].numel() > 0) else 0
+    rc = _CUDA_LIB.parallax_cuda_prefilter_unified(
+        int(W), wq_t.data_ptr(), wo_t.data_ptr(), wl_t.data_ptr(),
         q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
         q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
         t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr,
-        a11_t.data_ptr(),
+        csr_gpu["aa2m11"].data_ptr(),
         csr_gpu["m6_ind"].data_ptr(), csr_gpu["m6_t"].data_ptr(), csr_gpu["m6_p"].data_ptr(),
         csr_gpu["m6s_ind"].data_ptr(), csr_gpu["m6s_t"].data_ptr(), csr_gpu["m6s_p"].data_ptr(),
         csr_gpu["m6a_ind"].data_ptr(), csr_gpu["m6a_t"].data_ptr(), csr_gpu["m6a_p"].data_ptr(),
@@ -339,72 +479,71 @@ def prefilter_unified_cuda(
         csr_gpu["d5_ind"].data_ptr(), csr_gpu["d5_t"].data_ptr(), csr_gpu["d5_p"].data_ptr(),
         csr_gpu["d5s_ind"].data_ptr(), csr_gpu["d5s_t"].data_ptr(), csr_gpu["d5s_p"].data_ptr(),
         int(n_targets), int(top_k_out), int(max_df), float(min_u_score),
-        1 if use_aa else 0, 1 if use_3di else 0, int(n_ctas),
-        sc_b1.data_ptr(), sc_b2.data_ptr(), sc_tch.data_ptr(),
-        out_t.data_ptr(), out_s.data_ptr(),
+        1 if use_aa else 0, 1 if use_3di else 0,
+        int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride), int(n_ctas),
+        b1_scr.data_ptr(), b2_scr.data_ptr(), tch_scr.data_ptr(),
+        cand_t_g.data_ptr(), cand_s_g.data_ptr(),
     )
-    if err != 0:
-        raise RuntimeError(f"parallax_cuda_prefilter_unified failed with cudaError_t={err}")
-    return out_t.cpu().numpy(), out_s.cpu().numpy()
+    if rc != 0:
+        raise RuntimeError(f"CUDA unified prefilter kernel launch failed with error {rc}")
+    torch.cuda.synchronize(dev)
+    return cand_t_g.cpu().numpy(), cand_s_g.cpu().numpy()
 
 
 def prefilter_unified_fast(
     win_q_idx, win_q_off, win_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat,
-    b62, m3di, aa2m11,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa2m11,
     m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
     d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
-    n_targets: int, top_k_out: int, max_df: int, min_u_score: float,
-    use_aa: bool, use_3di: bool,
+    n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+    w_m11: int = 6, n_m11_keys: int = N_M11_6, w_3di: int = 5, n_3di_keys: int = N_3DI_5,
+    q_stride: int = 3,
 ):
-    W = int(win_q_idx.shape[0])
-    if _FAST_PREF_LIB is not None and W > 0:
+    """Unified CPU prefilter: C++ parallel backend when compiled (ABI v8), Numba fallback otherwise."""
+    W = len(win_q_idx)
+    if W == 0 or n_targets <= 0:
+        return np.full((W, top_k_out), -1, dtype=np.int32), np.zeros((W, top_k_out), dtype=np.float32)
+
+    m6_p_u32 = np.ascontiguousarray(m6_p, dtype=np.uint32)
+    m6s_p_u32 = np.ascontiguousarray(m6s_p, dtype=np.uint32)
+    m6a_p_u32 = np.ascontiguousarray(m6a_p, dtype=np.uint32)
+    m6b_p_u32 = np.ascontiguousarray(m6b_p, dtype=np.uint32)
+    d5_p_u32 = np.ascontiguousarray(d5_p, dtype=np.uint32)
+    d5s_p_u32 = np.ascontiguousarray(d5s_p, dtype=np.uint32)
+
+    if _FAST_PREF_LIB is not None:
         wq = np.ascontiguousarray(win_q_idx, dtype=np.int32)
         wo = np.ascontiguousarray(win_q_off, dtype=np.int32)
         wl = np.ascontiguousarray(win_q_len, dtype=np.int32)
-        qo = np.ascontiguousarray(q_offsets, dtype=np.int64)
-        qa = np.ascontiguousarray(q_aa_flat, dtype=np.uint8)
-        q3 = np.ascontiguousarray(q_3di_flat, dtype=np.uint8)
-        qal = np.ascontiguousarray(q_alpha_flat, dtype=np.float32)
-        qbi = np.ascontiguousarray(q_bias_flat, dtype=np.float32)
-        to = np.ascontiguousarray(t_offsets, dtype=np.int64)
-        ta = np.ascontiguousarray(t_aa_flat, dtype=np.uint8)
-        t3 = np.ascontiguousarray(t_3di_flat, dtype=np.uint8)
-        tb_c = np.ascontiguousarray(t_bias_flat, dtype=np.uint8) if (t_bias_flat is not None and len(t_bias_flat) == len(ta)) else None
-        tb_ptr = tb_c.ctypes.data if tb_c is not None else 0
-        b2 = np.ascontiguousarray(b62, dtype=np.float32)
-        m3 = np.ascontiguousarray(m3di, dtype=np.float32)
-        a11 = np.ascontiguousarray(aa2m11, dtype=np.uint8)
-        m6i = np.ascontiguousarray(m6_ind, dtype=np.int64); m6t = np.ascontiguousarray(m6_t, dtype=np.uint32); m6p = np.ascontiguousarray(m6_p, dtype=np.uint16)
-        m6si = np.ascontiguousarray(m6s_ind, dtype=np.int64); m6st = np.ascontiguousarray(m6s_t, dtype=np.uint32); m6sp = np.ascontiguousarray(m6s_p, dtype=np.uint16)
-        m6ai = np.ascontiguousarray(m6a_ind, dtype=np.int64); m6at = np.ascontiguousarray(m6a_t, dtype=np.uint32); m6ap = np.ascontiguousarray(m6a_p, dtype=np.uint16)
-        m6bi = np.ascontiguousarray(m6b_ind, dtype=np.int64); m6bt = np.ascontiguousarray(m6b_t, dtype=np.uint32); m6bp = np.ascontiguousarray(m6b_p, dtype=np.uint16)
-        d5i = np.ascontiguousarray(d5_ind, dtype=np.int64); d5t = np.ascontiguousarray(d5_t, dtype=np.uint32); d5p = np.ascontiguousarray(d5_p, dtype=np.uint16)
-        d5si = np.ascontiguousarray(d5s_ind, dtype=np.int64); d5st = np.ascontiguousarray(d5s_t, dtype=np.uint32); d5sp = np.ascontiguousarray(d5s_p, dtype=np.uint16)
         cand_t = np.full((W, top_k_out), -1, dtype=np.int32)
         cand_s = np.zeros((W, top_k_out), dtype=np.float32)
+        tb_ptr = t_bias_flat.ctypes.data if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else 0
         _FAST_PREF_LIB.prefilter_unified_cpp(
-            W, wq.ctypes.data, wo.ctypes.data, wl.ctypes.data,
-            qo.ctypes.data, qa.ctypes.data, q3.ctypes.data, qal.ctypes.data, qbi.ctypes.data,
-            to.ctypes.data, ta.ctypes.data, t3.ctypes.data, tb_ptr,
-            b2.ctypes.data, m3.ctypes.data, a11.ctypes.data,
-            m6i.ctypes.data, m6t.ctypes.data, m6p.ctypes.data,
-            m6si.ctypes.data, m6st.ctypes.data, m6sp.ctypes.data,
-            m6ai.ctypes.data, m6at.ctypes.data, m6ap.ctypes.data,
-            m6bi.ctypes.data, m6bt.ctypes.data, m6bp.ctypes.data,
-            d5i.ctypes.data, d5t.ctypes.data, d5p.ctypes.data,
-            d5si.ctypes.data, d5st.ctypes.data, d5sp.ctypes.data,
+            int(W), wq.ctypes.data, wo.ctypes.data, wl.ctypes.data,
+            q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
+            q_alpha_flat.ctypes.data, q_bias_flat.ctypes.data,
+            t_offsets.ctypes.data, t_aa_flat.ctypes.data, t_3di_flat.ctypes.data, tb_ptr,
+            b62.ctypes.data, m3di.ctypes.data, aa2m11.ctypes.data,
+            m6_ind.ctypes.data, m6_t.ctypes.data, m6_p_u32.ctypes.data,
+            m6s_ind.ctypes.data, m6s_t.ctypes.data, m6s_p_u32.ctypes.data,
+            m6a_ind.ctypes.data, m6a_t.ctypes.data, m6a_p_u32.ctypes.data,
+            m6b_ind.ctypes.data, m6b_t.ctypes.data, m6b_p_u32.ctypes.data,
+            d5_ind.ctypes.data, d5_t.ctypes.data, d5_p_u32.ctypes.data,
+            d5s_ind.ctypes.data, d5s_t.ctypes.data, d5s_p_u32.ctypes.data,
             int(n_targets), int(top_k_out), int(max_df), float(min_u_score),
             1 if use_aa else 0, 1 if use_3di else 0,
+            int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride),
             cand_t.ctypes.data, cand_s.ctypes.data,
         )
         return cand_t, cand_s
-    tb_arr = np.ascontiguousarray(t_bias_flat, dtype=np.uint8) if t_bias_flat is not None else np.empty(0, dtype=np.uint8)
+    tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
     return prefilter_unified_numba(
-        win_q_idx, win_q_off, win_q_len, q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
+        win_q_idx, win_q_off, win_q_len,
+        q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, tb_arr, b62, m3di, aa2m11,
-        m6_ind, m6_t, m6_p, m6s_ind, m6s_t, m6s_p, m6a_ind, m6a_t, m6a_p, m6b_ind, m6b_t, m6b_p,
-        d5_ind, d5_t, d5_p, d5s_ind, d5s_t, d5s_p,
-        n_targets, top_k_out, max_df, min_u_score, use_aa, use_3di,
+        m6_ind, m6_t, m6_p_u32, m6s_ind, m6s_t, m6s_p_u32, m6a_ind, m6a_t, m6a_p_u32, m6b_ind, m6b_t, m6b_p_u32,
+        d5_ind, d5_t, d5_p_u32, d5s_ind, d5s_t, d5s_p_u32,
+        int(n_targets), int(top_k_out), int(max_df), float(min_u_score), bool(use_aa), bool(use_3di),
+        int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride), _M11_OFFS, _T3D_OFFS,
     )

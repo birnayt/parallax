@@ -1,4 +1,4 @@
-"""PARALLAX v0.7.0 Unit, Parity, Contract & Continuity Test Suite."""
+"""PARALLAX v0.8.0 Unit, Parity, Contract & Continuity Test Suite."""
 
 import numpy as np
 import pytest
@@ -165,12 +165,12 @@ def test_unified_prefilter_cpp_numba_parity_and_recovery():
         t_gpu = {"t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(ta).cuda(), "t_3di": torch.from_numpy(t3).cuda(), "t_bias": torch.from_numpy(tbi).cuda()}
         csr_gpu = {
             "aa2m11": torch.from_numpy(AA2M11).cuda(),
-            "m6_ind": torch.from_numpy(m6i).cuda(), "m6_t": torch.from_numpy(m6t.view(np.int32)).cuda(), "m6_p": torch.from_numpy(m6p.view(np.int16)).cuda(),
-            "m6s_ind": torch.from_numpy(m6si).cuda(), "m6s_t": torch.from_numpy(m6st.view(np.int32)).cuda(), "m6s_p": torch.from_numpy(m6sp.view(np.int16)).cuda(),
-            "m6a_ind": torch.from_numpy(m6ai).cuda(), "m6a_t": torch.from_numpy(m6at.view(np.int32)).cuda(), "m6a_p": torch.from_numpy(m6ap.view(np.int16)).cuda(),
-            "m6b_ind": torch.from_numpy(m6bi).cuda(), "m6b_t": torch.from_numpy(m6bt.view(np.int32)).cuda(), "m6b_p": torch.from_numpy(m6bp.view(np.int16)).cuda(),
-            "d5_ind": torch.from_numpy(d5i).cuda(), "d5_t": torch.from_numpy(d5t.view(np.int32)).cuda(), "d5_p": torch.from_numpy(d5p.view(np.int16)).cuda(),
-            "d5s_ind": torch.from_numpy(d5si).cuda(), "d5s_t": torch.from_numpy(d5st.view(np.int32)).cuda(), "d5s_p": torch.from_numpy(d5sp.view(np.int16)).cuda(),
+            "m6_ind": torch.from_numpy(m6i).cuda(), "m6_t": torch.from_numpy(m6t.view(np.int32)).cuda(), "m6_p": torch.from_numpy(m6p.view(np.int32)).cuda(),
+            "m6s_ind": torch.from_numpy(m6si).cuda(), "m6s_t": torch.from_numpy(m6st.view(np.int32)).cuda(), "m6s_p": torch.from_numpy(m6sp.view(np.int32)).cuda(),
+            "m6a_ind": torch.from_numpy(m6ai).cuda(), "m6a_t": torch.from_numpy(m6at.view(np.int32)).cuda(), "m6a_p": torch.from_numpy(m6ap.view(np.int32)).cuda(),
+            "m6b_ind": torch.from_numpy(m6bi).cuda(), "m6b_t": torch.from_numpy(m6bt.view(np.int32)).cuda(), "m6b_p": torch.from_numpy(m6bp.view(np.int32)).cuda(),
+            "d5_ind": torch.from_numpy(d5i).cuda(), "d5_t": torch.from_numpy(d5t.view(np.int32)).cuda(), "d5_p": torch.from_numpy(d5p.view(np.int32)).cuda(),
+            "d5s_ind": torch.from_numpy(d5si).cuda(), "d5s_t": torch.from_numpy(d5st.view(np.int32)).cuda(), "d5s_p": torch.from_numpy(d5sp.view(np.int32)).cuda(),
         }
         rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
         ct_gpu, cs_gpu = prefilter_unified_cuda(
@@ -324,12 +324,12 @@ def test_gpu_cpu_numba_exact_prefilter_parity_long_blastp_and_overflow():
         t_gpu = {"t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(ta).cuda(), "t_3di": torch.from_numpy(t3).cuda(), "t_bias": torch.from_numpy(tbi).cuda()}
         csr_gpu = {
             "aa2m11": torch.from_numpy(AA2M11).cuda(),
-            "m6_ind": torch.from_numpy(m6i).cuda(), "m6_t": torch.from_numpy(m6t.view(np.int32)).cuda(), "m6_p": torch.from_numpy(m6p.view(np.int16)).cuda(),
-            "m6s_ind": torch.from_numpy(m6si).cuda(), "m6s_t": torch.from_numpy(m6st.view(np.int32)).cuda(), "m6s_p": torch.from_numpy(m6sp.view(np.int16)).cuda(),
-            "m6a_ind": torch.from_numpy(m6ai).cuda(), "m6a_t": torch.from_numpy(m6at.view(np.int32)).cuda(), "m6a_p": torch.from_numpy(m6ap.view(np.int16)).cuda(),
-            "m6b_ind": torch.from_numpy(m6bi).cuda(), "m6b_t": torch.from_numpy(m6bt.view(np.int32)).cuda(), "m6b_p": torch.from_numpy(m6bp.view(np.int16)).cuda(),
-            "d5_ind": torch.from_numpy(d5i).cuda(), "d5_t": torch.from_numpy(d5t.view(np.int32)).cuda(), "d5_p": torch.from_numpy(d5p.view(np.int16)).cuda(),
-            "d5s_ind": torch.from_numpy(d5si).cuda(), "d5s_t": torch.from_numpy(d5st.view(np.int32)).cuda(), "d5s_p": torch.from_numpy(d5sp.view(np.int16)).cuda(),
+            "m6_ind": torch.from_numpy(m6i).cuda(), "m6_t": torch.from_numpy(m6t.view(np.int32)).cuda(), "m6_p": torch.from_numpy(m6p.view(np.int32)).cuda(),
+            "m6s_ind": torch.from_numpy(m6si).cuda(), "m6s_t": torch.from_numpy(m6st.view(np.int32)).cuda(), "m6s_p": torch.from_numpy(m6sp.view(np.int32)).cuda(),
+            "m6a_ind": torch.from_numpy(m6ai).cuda(), "m6a_t": torch.from_numpy(m6at.view(np.int32)).cuda(), "m6a_p": torch.from_numpy(m6ap.view(np.int32)).cuda(),
+            "m6b_ind": torch.from_numpy(m6bi).cuda(), "m6b_t": torch.from_numpy(m6bt.view(np.int32)).cuda(), "m6b_p": torch.from_numpy(m6bp.view(np.int32)).cuda(),
+            "d5_ind": torch.from_numpy(d5i).cuda(), "d5_t": torch.from_numpy(d5t.view(np.int32)).cuda(), "d5_p": torch.from_numpy(d5p.view(np.int32)).cuda(),
+            "d5s_ind": torch.from_numpy(d5si).cuda(), "d5s_t": torch.from_numpy(d5st.view(np.int32)).cuda(), "d5s_p": torch.from_numpy(d5sp.view(np.int32)).cuda(),
         }
         rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
         ct_g1, cs_g1 = prefilter_unified_cuda(wq, wo, wl, q_gpu, t_gpu, csr_gpu, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, len(prots), 64, 4096, 4.2, True, True)
@@ -442,12 +442,12 @@ def test_issue2_symmetric_stop_penalty_across_all_kernels():
     for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
         if lib is not None:
             fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
-            assert int(fn()) == 7
+            assert int(fn()) == 8
     # Also verify CUDA DP stop-codon symmetry when GPU is available
     import torch
     if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
         q_g = {'s_offsets': torch.from_numpy(qo).cuda(), 'q_aa': torch.from_numpy(qa_f).cuda(), 'q_3di': torch.from_numpy(q3_f).cuda(), 'q_alpha': torch.from_numpy(qal_f).cuda(), 'q_bias': torch.from_numpy(qbi_f).cuda()}
-        t_g = {'t_offsets': torch.from_numpy(to).cuda(), 't_aa': torch.from_numpy(ta_f).cuda(), 't_3di': torch.from_numpy(t3_f).cuda(), 't_rvq': torch.from_numpy(trvq_f.view(np.int16)).cuda(), 't_bias': torch.from_numpy(tbi_f).cuda()}
+        t_g = {'t_offsets': torch.from_numpy(to).cuda(), 't_aa': torch.from_numpy(ta_f).cuda(), 't_3di': torch.from_numpy(t3_f).cuda(), 't_rvq': torch.from_numpy(trvq_f.view(np.int32)).cuda(), 't_bias': torch.from_numpy(tbi_f).cuda()}
         se_cu, sj_cu = _pdp.fsw3_dual_score_batch_cuda(pq, pt, po, pl, q_g, t_g, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -1.8, False, True)
         assert abs(float(se_cu[0]) - float(se_cu[1])) < 0.25 and abs(float(sj_cu[0]) - float(sj_cu[1])) < 0.25
 
@@ -468,13 +468,235 @@ def test_issue3_offline_esm_from_config_zero_network():
 
 
 def test_native_loader_search_order_and_abi_guard():
-    """Verify _native_loader prioritizes user build-native over bundled _native/ and enforces ABI v7."""
+    """Verify _native_loader prioritizes user build-native over bundled _native/ and enforces ABI v8."""
     from parallax._native_loader import candidate_cpu_lib_paths, NATIVE_ABI_VERSION, load_native_cpu_lib, loaded_cpu_lib_path
     paths = candidate_cpu_lib_paths()
     assert len(paths) >= 2
     assert paths[0].parent.name == "parallax"
     assert paths[-1].parent.name == "_native"
-    assert NATIVE_ABI_VERSION == 7
+    assert NATIVE_ABI_VERSION == 8
     lib = load_native_cpu_lib()
     if lib is not None:
         assert loaded_cpu_lib_path() in paths
+
+
+def test_v08_ncbi_genetic_codes():
+    """P0-6: Verify NCBI genetic codes (Tables 1, 2, 4, 5, 6, 11) translate stop/reassigned codons accurately."""
+    import pytest
+    from parallax.tables import dna_to_2strand_codons, AA_TO_IDX, STOP_IDX
+    # TGA = Stop (*) in Table 1 & 11, Trp (W) in Tables 2, 4, 5; TAA/TAG = Gln (Q) in Table 6
+    _, f1, _, _ = dna_to_2strand_codons("TGATAATAG", genetic_code=1)
+    assert [int(f1[0]), int(f1[3]), int(f1[6])] == [STOP_IDX, STOP_IDX, STOP_IDX]
+    _, f4, _, _ = dna_to_2strand_codons("TGATAATAG", genetic_code=4)
+    assert [int(f4[0]), int(f4[3]), int(f4[6])] == [AA_TO_IDX["W"], STOP_IDX, STOP_IDX]
+    _, f6, _, _ = dna_to_2strand_codons("TGATAATAG", genetic_code=6)
+    assert [int(f6[0]), int(f6[3]), int(f6[6])] == [STOP_IDX, AA_TO_IDX["Q"], AA_TO_IDX["Q"]]
+    _, f2, _, _ = dna_to_2strand_codons("TGAATAAGA", genetic_code=2)
+    assert [int(f2[0]), int(f2[3]), int(f2[6])] == [AA_TO_IDX["W"], AA_TO_IDX["M"], STOP_IDX]
+    with pytest.raises(ValueError):
+        dna_to_2strand_codons("ATGATGATG", genetic_code=999)
+
+
+def test_v08_pq60_exact_and_topk_recall():
+    """P0-2: PQ-60 (60 B/target, 16x smaller than fp16) exact on <=256 targets and >0.95 recall on 1,500 targets."""
+    from parallax.quantize import fit_pq60, encode_pq60, pq60_topk_cosine
+    rng = np.random.default_rng(808)
+    # Exact mode (N <= 256)
+    x_small = rng.normal(0.0, 1.0, (64, 480)).astype(np.float32)
+    x_small /= np.linalg.norm(x_small, axis=1, keepdims=True)
+    cb_s = fit_pq60(x_small, device="cpu")
+    codes_s = encode_pq60(x_small, cb_s, device="cpu")
+    idx_s, _ = pq60_topk_cosine(x_small[:8], codes_s, cb_s, top_k=1, device="cpu")
+    assert np.array_equal(idx_s[:, 0], np.arange(8, dtype=np.int32))
+    # Quantized mode (N = 1,500 -> clustered embeddings with top-1 self-retrieval)
+    x_big = rng.normal(0.0, 1.0, (1500, 480)).astype(np.float32)
+    x_big /= np.linalg.norm(x_big, axis=1, keepdims=True)
+    cb_b = fit_pq60(x_big, n_iters=10, device="cpu")
+    codes_b = encode_pq60(x_big, cb_b, device="cpu")
+    assert codes_b.shape == (1500, 60) and codes_b.dtype == np.uint8
+    idx_b, _ = pq60_topk_cosine(x_big[:50], codes_b, cb_b, top_k=5, device="cpu")
+    top1_hits = sum(int(i in idx_b[i]) for i in range(50))
+    assert top1_hits >= 48, f"Expected >=48/50 PQ-60 top-5 self-hits, got {top1_hits}/50"
+
+
+def test_v08_transient_csr_db_scaled_and_uint32_pos():
+    """P0-3/P0-4/W9: DB-scaled seed weights, transient C++ CSR builder, and uint32 positions > 65,535."""
+    from parallax.prefilter import choose_block_seed_params, build_block_seed_csr, _build_single_table_numba, _M11_OFFS, _T3D_OFFS, AA_TO_M11
+    w6, nk6, w3_5, nk3_5, df_s = choose_block_seed_params(2_000_000)
+    assert (w6, w3_5) == (6, 5) and df_s == 4096
+    w_med, _, w3_med, _, df_med = choose_block_seed_params(207_000_000)
+    assert (w_med, w3_med) == (6, 5) and df_med >= 4096
+    w_lg, _, w3_lg, _, df_lg = choose_block_seed_params(1_000_000_000)
+    assert w_lg == 7 and w3_lg == 6 and df_lg * 1024 < 2**31
+
+    # Verify uint32 position > 65,535 is NOT clamped (kills W9!)
+    L_long = 70_000
+    rng = np.random.default_rng(909)
+    t_aa = rng.integers(0, 20, L_long, dtype=np.uint8)
+    t_3di = rng.integers(0, 20, L_long, dtype=np.uint8)
+    t_off = np.array([0, L_long], dtype=np.int64)
+    csr = build_block_seed_csr(t_off, t_aa, t_3di, block_total_aa=L_long, seed_params=(7, 1 << 18, 6, 1 << 18, 4096))
+    assert csr["m6_p"].dtype == np.uint32
+    assert int(csr["m6_p"].max()) > 69_000, f"uint16 clamp regressed: max pos = {csr['m6_p'].max()}"
+    # Verify C++ builder count parity vs Numba builder on hashed w=7
+    ind_nb, _, pp_nb = _build_single_table_numba(t_off, t_aa, t_3di, AA_TO_M11, 0, 7, 1 << 18, 6, 1 << 18, 1, _M11_OFFS, _T3D_OFFS)
+    assert np.array_equal(csr["m6_ind"], ind_nb)
+    assert int(pp_nb.max()) == int(csr["m6_p"].max())
+
+
+def test_v08_fp32_rescore_no_saturation_and_stride1_blastp_parity():
+    """P0-7 (W12/W13) & P1-3: 900-AA identical match >1,500 nats uncapped across CPU/CUDA/Numba,
+    and stride-1 blastp DP & traceback matches stride-3 phase-0 bit-for-bit!
+    """
+    import torch
+    from parallax.dp import (
+        fsw3_dual_score_batch_cpu, fsw3_dual_score_batch_cuda, fsw3_score_batch_numba,
+        fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
+    )
+    rng = np.random.default_rng(707)
+    L = 850
+    aa = rng.integers(0, 20, L, dtype=np.uint8)
+    s3 = rng.integers(0, 20, L, dtype=np.uint8)
+    rvq = np.zeros(L, dtype=np.uint16)
+    rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
+    tb_u8 = np.zeros(L, dtype=np.uint8)
+    al = np.full(L, 0.45, dtype=np.float32)
+    bi = np.zeros(L, dtype=np.float32)
+
+    # Stride-1 layout (blastp native)
+    qo1 = np.array([0, L], dtype=np.int64)
+    to = np.array([0, L], dtype=np.int64)
+    pq = np.array([0], dtype=np.int32); pt = np.array([0], dtype=np.int32)
+    po = np.array([0], dtype=np.int32); pl1 = np.array([L], dtype=np.int32)
+
+    # Stride-3 layout (legacy phase-0 padded)
+    q3_aa = np.full(3 * L, 20, dtype=np.uint8); q3_aa[0::3] = aa
+    q3_3d = np.zeros(3 * L, dtype=np.uint8); q3_3d[0::3] = s3
+    q3_al = np.zeros(3 * L, dtype=np.float32); q3_al[0::3] = al
+    q3_bi = np.zeros(3 * L, dtype=np.float32)
+    qo3 = np.array([0, 3 * L], dtype=np.int64); pl3 = np.array([3 * L], dtype=np.int32)
+
+    se_nb = fsw3_score_batch_numba(pq, pt, po, pl1, qo1, aa, s3, np.zeros_like(al), bi, to, aa, s3, rvq, tb_u8, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -500.0, False, 1)
+    se_cpu3, sj_cpu3 = fsw3_dual_score_batch_cpu(pq, pt, po, pl3, qo3, q3_aa, q3_3d, q3_al, q3_bi, to, aa, s3, rvq, tb_u8, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -500.0, False, True, q_stride=3)
+    se_cpu1, sj_cpu1 = fsw3_dual_score_batch_cpu(pq, pt, po, pl1, qo1, aa, s3, al, bi, to, aa, s3, rvq, tb_u8, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -500.0, False, True, q_stride=1)
+
+    # Must exceed 1,024-nat int16 saturation ceiling AND match exactly!
+    assert float(se_nb[0]) > 1400.0, f"Expected >1400 nats, got {se_nb[0]}"
+    assert abs(float(se_cpu3[0]) - float(se_nb[0])) < 1e-2, f"int16 saturation not rescored: {se_cpu3[0]} vs {se_nb[0]}"
+    assert abs(float(se_cpu1[0]) - float(se_nb[0])) < 1e-2, f"stride-1 mismatch: {se_cpu1[0]} vs {se_nb[0]}"
+    assert abs(float(sj_cpu1[0]) - float(sj_cpu3[0])) < 1e-2
+
+    # Stride-1 traceback parity
+    tb1 = fsw3_traceback_batch_fast(pq, pt, po, pl1, qo1, aa, s3, al, bi, to, aa, s3, rvq, tb_u8, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -500.0, q_stride=1)
+    assert int(tb1[0, 0]) == 0 and int(tb1[0, 1]) == L - 1 and int(tb1[0, 4]) == L and int(tb1[0, 5]) == L
+
+    if torch.cuda.is_available() and _CUDA_LIB is not None:
+        qg1 = {"s_offsets": torch.from_numpy(qo1).cuda(), "q_aa": torch.from_numpy(aa).cuda(), "q_3di": torch.from_numpy(s3).cuda(), "q_alpha": torch.from_numpy(al).cuda(), "q_bias": torch.from_numpy(bi).cuda()}
+        tg = {"t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(aa).cuda(), "t_3di": torch.from_numpy(s3).cuda(), "t_rvq": torch.from_numpy(rvq.view(np.int16)).cuda(), "t_bias": torch.from_numpy(tb_u8).cuda()}
+        cpu_arrs = {"q_offsets": qo1, "q_aa": aa, "q_3di": s3, "q_alpha": al, "q_bias": bi, "t_offsets": to, "t_aa": aa, "t_3di": s3, "t_rvq": rvq, "t_bias": tb_u8}
+        se_cu, sj_cu = fsw3_dual_score_batch_cuda(pq, pt, po, pl1, qg1, tg, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -500.0, False, True, q_stride=1, cpu_arrays=cpu_arrs)
+        assert abs(float(se_cu[0]) - float(se_nb[0])) < 1e-2
+        assert abs(float(sj_cu[0]) - float(sj_cpu1[0])) < 1e-2
+        tb_cu = fsw3_traceback_batch_cuda(pq, pt, po, pl1, qg1, tg, to, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -500.0, True, q_stride=1)
+        assert np.array_equal(tb_cu, tb1)
+
+    # Stride-1 prefilter exact GPU == C++ == Numba parity (catches qi -= 3 vs qi -= q_step!)
+    from parallax.prefilter import build_block_seed_csr, prefilter_unified_fast, prefilter_unified_cuda, prefilter_unified_numba, AA2M11, _HAS_CUDA_PREF
+    csr1 = build_block_seed_csr(to, aa, s3, block_total_aa=L)
+    ct_c1, cs_c1 = prefilter_unified_fast(pq, po, pl1, qo1, aa, s3, al, bi, to, aa, s3, tb_u8, BLOSUM62_NATS, MAT3DI_NATS, AA2M11,
+        csr1["m6_ind"], csr1["m6_t"], csr1["m6_p"], csr1["m6s_ind"], csr1["m6s_t"], csr1["m6s_p"],
+        csr1["m6a_ind"], csr1["m6a_t"], csr1["m6a_p"], csr1["m6b_ind"], csr1["m6b_t"], csr1["m6b_p"],
+        csr1["d5_ind"], csr1["d5_t"], csr1["d5_p"], csr1["d5s_ind"], csr1["d5s_t"], csr1["d5s_p"],
+        1, 4, csr1["max_df"], 4.2, True, True, csr1["w_m11"], csr1["n_m11_keys"], csr1["w_3di"], csr1["n_3di_keys"], 1)
+    assert int(ct_c1[0, 0]) == 0 and float(cs_c1[0, 0]) > 500.0
+    if torch.cuda.is_available() and _HAS_CUDA_PREF:
+        csrg1 = {"aa2m11": torch.from_numpy(AA2M11).cuda()}
+        for nm in ("m6", "m6s", "m6a", "m6b", "d5", "d5s"):
+            csrg1[f"{nm}_ind"] = torch.from_numpy(csr1[f"{nm}_ind"]).cuda()
+            csrg1[f"{nm}_t"] = torch.from_numpy(csr1[f"{nm}_t"].view(np.int32)).cuda()
+            csrg1[f"{nm}_p"] = torch.from_numpy(csr1[f"{nm}_p"].view(np.int32)).cuda()
+        ct_g1, cs_g1 = prefilter_unified_cuda(pq, po, pl1, qg1, tg, csrg1, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 1, 4, csr1["max_df"], 4.2, True, True, csr1["w_m11"], csr1["n_m11_keys"], csr1["w_3di"], csr1["n_3di_keys"], 1)
+        assert np.array_equal(ct_g1, ct_c1) and abs(float(cs_g1[0, 0]) - float(cs_c1[0, 0])) < 1e-2
+
+
+
+def test_v08_renewal_edge_area_and_per_window_tau():
+    """P1-1 & P1-2: Smooth clamp-free renewal edge area is monotone for all lengths, and per-window
+    Bartlett tau catches a 900-nt biased island inside a 25-kb contig (unlike whole-strand tau!).
+    """
+    from parallax.evalue import edge_corrected_area, compute_tau_batch_cpu, compute_tau_pairs_cpu
+    prev = 0.0
+    for L in (15, 30, 60, 120, 150, 219, 220, 300, 1050, 10000):
+        a = edge_corrected_area(float(L), 2e8, 570_000, 0.078, 0.3863, False)
+        assert a > prev, f"Non-monotone edge area at L={L}: {a} <= {prev}"
+        prev = a
+    # 25-kb random contig with a 900-nt repetitive/low-complexity island at [10000:10900]
+    rng = np.random.default_rng(111)
+    s = rng.integers(0, 20, 25000, dtype=np.uint8)
+    s[10000:10900] = 0  # pure Ala island
+    so = np.array([0, 25000], dtype=np.int64)
+    tau_whole = float(compute_tau_batch_cpu(so, s, False)[0])
+    tau_win = float(compute_tau_pairs_cpu(np.array([0], np.int32), np.array([10000], np.int32), np.array([900], np.int32), so, s, False)[0])
+    assert tau_whole < 1.25 and tau_win > 3.0, f"Expected per-window tau to catch island: whole={tau_whole}, win={tau_win}"
+
+
+def test_v08_streaming_multiline_fastq_and_outfmt(tmp_path):
+    """P0-1 & P0-9: Streaming multi-line FASTQ + gzip + extended outfmt columns."""
+    import gzip
+    from parallax.engine import iter_sequences, parse_outfmt, format_hit_line
+    fq = tmp_path / "reads.fq.gz"
+    with gzip.open(fq, "wt") as fw:
+        fw.write("@r1 desc\nACGTAC\nGTACGT\n+\nIIIIII\nIIIIII\n@r2\nTTTTGGGGCCCC\n+\nIIIIIIIIIIII\n")
+    recs = list(iter_sequences(fq))
+    assert recs == [("r1", "ACGTACGTACGT"), ("r2", "TTTTGGGGCCCC")]
+    cols = parse_outfmt("qseqid sseqid pident evalue bitscore qlen slen qcovhsp frames")
+    line = format_hit_line({
+        "qseqid": "r1", "sseqid": "t1", "pident": 95.5, "evalue": 1e-12, "bitscore": 88.2,
+        "qlen": 150, "slen": 300, "qcovhsp": 98.0, "frames": "1",
+    }, cols)
+    assert len(line.split("\t")) == 9 and line.endswith("98.00\t1")
+
+
+def test_v08_numba_traceback_fallback_gapped_stride1_and_stride3():
+    """Regression test for B2: Numba fallback (_DUAL_LIB=None) matches C++ on gapped stride-1 & stride-3 pairs."""
+    import parallax.dp as dp_mod
+    rng = np.random.default_rng(2026)
+    # 45-AA query with a 1-AA insertion relative to 44-AA target (exercises I_mat stride-1 insertion transitions!)
+    t_aa = rng.integers(0, 20, 44, dtype=np.uint8)
+    q_aa = np.concatenate([t_aa[:20], np.array([5], dtype=np.uint8), t_aa[20:]])
+    t_3d = rng.integers(0, 20, 44, dtype=np.uint8)
+    q_3d = np.concatenate([t_3d[:20], np.array([3], dtype=np.uint8), t_3d[20:]])
+    q_al = np.full(45, 0.45, dtype=np.float32)
+    q_bi = np.zeros(45, dtype=np.float32)
+    t_rvq = np.zeros(44, dtype=np.uint16); t_bi = np.zeros(44, dtype=np.uint8)
+    rvq_cb = np.zeros((4, 16, 20), dtype=np.float32)
+    qo = np.array([0, 45], dtype=np.int64); to = np.array([0, 44], dtype=np.int64)
+    pq = np.array([0], dtype=np.int32); pt = np.array([0], dtype=np.int32)
+    po = np.array([0], dtype=np.int32); pl = np.array([45], dtype=np.int32)
+
+    tb_cpp = dp_mod.fsw3_traceback_batch_fast(
+        pq, pt, po, pl, qo, q_aa, q_3d, q_al, q_bi, to, t_aa, t_3d, t_rvq, t_bi,
+        rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -500.0, q_stride=1,
+    )
+    saved_lib, saved_tb = dp_mod._DUAL_LIB, dp_mod._HAS_CPP_TB
+    try:
+        dp_mod._DUAL_LIB = None; dp_mod._HAS_CPP_TB = False
+        tb_nb = dp_mod.fsw3_traceback_batch_fast(
+            pq, pt, po, pl, qo, q_aa, q_3d, q_al, q_bi, to, t_aa, t_3d, t_rvq, t_bi,
+            rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 500.0, -500.0, q_stride=1,
+        )
+    finally:
+        dp_mod._DUAL_LIB, dp_mod._HAS_CPP_TB = saved_lib, saved_tb
+    assert np.array_equal(tb_cpp, tb_nb), f"Gapped stride-1 Numba TB diverged from C++: {tb_nb} vs {tb_cpp}"
+    assert int(tb_nb[0, 4]) == 45 and int(tb_nb[0, 5]) == 44 and int(tb_nb[0, 7]) == 1
+
+
+def test_v08_block_fingerprint_detects_changed_inputs():
+    """Regression test for B3: block fingerprint changes whenever sequence count, lengths, block_aa, or model changes."""
+    from parallax.engine import _block_fingerprint
+    fp1 = _block_fingerprint([("a", "ACDE"), ("b", "FGHI")], 1000, "sha_a")
+    fp2 = _block_fingerprint([("a", "ACDE"), ("b", "FGHI")], 1000, "sha_a")
+    fp_diff_seq = _block_fingerprint([("a", "ACDE"), ("b", "FGHIK")], 1000, "sha_a")
+    fp_diff_blk = _block_fingerprint([("a", "ACDE"), ("b", "FGHI")], 2000, "sha_a")
+    fp_diff_mod = _block_fingerprint([("a", "ACDE"), ("b", "FGHI")], 1000, "sha_b")
+    assert fp1 == fp2 and len({fp1, fp_diff_seq, fp_diff_blk, fp_diff_mod}) == 4

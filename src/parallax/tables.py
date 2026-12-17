@@ -20,6 +20,57 @@ CODON64_TO_AA = np.full(65, UNK_IDX, dtype=np.uint8)
 for idx, aa in enumerate(_GENETIC_CODE_STR):
     CODON64_TO_AA[idx] = STOP_IDX if aa == "*" else AA_TO_IDX[aa]
 
+# Canonical calibrated scoring constants (single source of truth matching alp_dual.json)
+CALIBRATED_W_3DI_MAX = 0.58
+CALIBRATED_GO = 3.8
+CALIBRATED_GE = 0.55
+CALIBRATED_FS = 4.2
+CALIBRATED_STOP_PEN = -1.8
+
+# Standard NCBI genetic code AA strings in Base1/Base2/Base3 (TCAG) order
+_NCBI_TCAG_TABLES: dict[int, str] = {
+    1:  "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    2:  "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSS**VVVVAAAADDEEGGGG",
+    3:  "FFLLSSSSYY**CCWWTTTTPPPPHHQQRRRRIIMMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    4:  "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    5:  "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSSSVVVVAAAADDEEGGGG",
+    6:  "FFLLSSSSYYQQCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    9:  "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG",
+    10: "FFLLSSSSYY**CCCWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    11: "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    12: "FFLLSSSSYY**CC*WLLLSPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    13: "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNKKSSGGVVVVAAAADDEEGGGG",
+    14: "FFLLSSSSYYY*CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNNKSSSSVVVVAAAADDEEGGGG",
+    16: "FFLLSSSSYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    21: "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIMMTTTTNNNKSSSSVVVVAAAADDEEGGGG",
+    22: "FFLLSS*SYY*LCC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    23: "FF*LSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+    24: "FFLLSSSSYY**CCWWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSSKVVVVAAAADDEEGGGG",
+    25: "FFLLSSSSYY**CCGWLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG",
+}
+_TCAG_TO_ACGT = [3, 1, 0, 2]
+_CODON_TABLE_CACHE: dict[int, np.ndarray] = {1: CODON64_TO_AA}
+
+
+def get_codon_table(genetic_code: int = 1) -> np.ndarray:
+    """Return 65-entry uint8 codon table in A=0,C=1,G=2,T=3 order (0..19 AA, 20 stop, 21 unknown)."""
+    gc = int(genetic_code)
+    tbl = _CODON_TABLE_CACHE.get(gc)
+    if tbl is not None:
+        return tbl
+    aa_str = _NCBI_TCAG_TABLES.get(gc)
+    if aa_str is None:
+        raise ValueError(f"Unsupported NCBI genetic code {gc}. Supported: {sorted(_NCBI_TCAG_TABLES)}")
+    out = np.full(65, UNK_IDX, dtype=np.uint8)
+    for i1, b1 in enumerate(_TCAG_TO_ACGT):
+        for i2, b2 in enumerate(_TCAG_TO_ACGT):
+            for i3, b3 in enumerate(_TCAG_TO_ACGT):
+                ch = aa_str[i1 * 16 + i2 * 4 + i3]
+                out[(b1 << 4) | (b2 << 2) | b3] = STOP_IDX if ch == "*" else AA_TO_IDX[ch]
+    _CODON_TABLE_CACHE[gc] = out
+    return out
+
+
 AA_BG_PROBS = np.array([
     0.0825, 0.0138, 0.0546, 0.0672, 0.0386,
     0.0707, 0.0227, 0.0591, 0.0580, 0.0965,
@@ -108,10 +159,10 @@ def _dna_bytes_to_2strand_codons_numba(dna_u8: np.ndarray, base_map: np.ndarray,
     return fwd_cod, fwd_aa, rev_cod, rev_aa
 
 
-def dna_to_2strand_codons(dna_seq: str):
-    """Encode DNA sequence into 2-strand codon-stride-1 arrays (exact bijection with 6 reading frames)."""
-    arr = np.frombuffer(dna_seq.encode("ascii"), dtype=np.uint8)
-    return _dna_bytes_to_2strand_codons_numba(arr, _BASE_MAP, _COMP_BASE, CODON64_TO_AA)
+def dna_to_2strand_codons(dna_seq: str, genetic_code: int = 1):
+    """Encode DNA/RNA sequence into 2-strand codon-stride-1 arrays for any NCBI genetic code."""
+    arr = np.frombuffer(dna_seq.encode("ascii", errors="ignore"), dtype=np.uint8)
+    return _dna_bytes_to_2strand_codons_numba(arr, _BASE_MAP, _COMP_BASE, get_codon_table(genetic_code))
 
 
 def protein_to_aa_idx(seq: str) -> np.ndarray:

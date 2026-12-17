@@ -1,4 +1,4 @@
-"""PARALLAX v0.7 Continuous 3-Layer Significance & E-Value Engine.
+"""PARALLAX v0.8 Continuous 3-Layer Significance & E-Value Engine.
   Layer 1: Altschul-Gish finite-length edge-corrected area + continuous Bartlett repeat-excess tau_LR(Q)
   Layer 2: Ungated Dirichlet-shrunk pairwise Yu-Altschul & continuous Product-MGF compositional adjustment
   Layer 3: Uniform 2-strand per-hit Q vs rev(T) local null subtraction + Bonferroni union bound
@@ -10,7 +10,7 @@ import math
 from pathlib import Path as _Path
 import numpy as np
 from numba import njit, prange
-from .tables import AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS
+from .tables import AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS, CALIBRATED_W_3DI_MAX
 
 
 @njit(cache=True)
@@ -77,8 +77,30 @@ def _compute_analytical_joint_entropy(alpha: float = 0.58) -> float:
 
 
 BLOSUM62_REL_ENTROPY_NATS: float = _compute_analytical_b62_entropy()
-JOINT_REL_ENTROPY_NATS: float = _compute_analytical_joint_entropy(0.58)
+JOINT_REL_ENTROPY_NATS: float = _compute_analytical_joint_entropy(CALIBRATED_W_3DI_MAX)
 _BG_COLLISION_PROB: float = float(np.sum(AA_BG_PROBS.astype(np.float64) ** 2))
+
+
+@njit(cache=True)
+def _smooth_eff_len(L: float, mu_hsp: float) -> float:
+    """Exact Gaussian renewal expectation E[max(0, L - X)] for X ~ N(mu_hsp, mu_hsp).
+
+    Smooth C-infinity, strictly positive, strictly increasing in L, asymptotically L - mu_hsp
+    for L >> mu_hsp (Altschul-Gish 1996 / Sheetlin-Park-Spouge 2005), eliminating discontinuous
+    hard clamps (0.72, 0.50, 5.0, 100.0) on short reads and small databases.
+    """
+    if mu_hsp <= 1e-6:
+        return max(1.0, L)
+    sig = math.sqrt(max(1.0, mu_hsp))
+    z = (L - mu_hsp) / sig
+    tail = L / (L + mu_hsp)
+    if z > 8.0:
+        return (L - mu_hsp) + tail
+    if z < -8.0:
+        return tail
+    phi = 0.3989422804014327 * math.exp(-0.5 * z * z)
+    Phi = 0.5 * (1.0 + math.erf(z * 0.7071067811865475))
+    return (L - mu_hsp) * Phi + sig * phi + tail
 
 
 @njit(cache=True)
@@ -86,16 +108,16 @@ def edge_corrected_area(
     q_len: float, db_total_aa: float, db_n_targets: int,
     K0: float, h_entropy: float, is_protein: bool = False,
 ) -> float:
-    """Altschul-Gish (1996) finite-length edge-corrected search area L_eff * N_eff."""
+    """Clamp-free smooth renewal-theory Altschul-Gish finite-length edge-corrected area L_eff * N_eff."""
     n_t = max(1, db_n_targets)
     N_db = max(1.0, db_total_aa)
     L_frame = max(1.0, q_len if is_protein else (q_len / 3.0))
     n_strands = 1.0 if is_protein else 2.0
     raw_prod = max(1.0, K0 * (n_strands * L_frame) * N_db)
-    l_hsp = max(0.0, math.log(raw_prod) / max(0.05, h_entropy))
-    L_eff = n_strands * max(5.0, L_frame - min(l_hsp, 0.72 * L_frame))
+    l_hsp = max(0.0, math.log(raw_prod) / max(1e-6, h_entropy))
+    L_eff = n_strands * _smooth_eff_len(L_frame, l_hsp)
     mean_t = N_db / float(n_t)
-    N_eff = max(100.0, N_db - float(n_t) * min(l_hsp, 0.50 * mean_t))
+    N_eff = float(n_t) * _smooth_eff_len(mean_t, l_hsp)
     return L_eff * N_eff
 
 
@@ -146,12 +168,66 @@ def compute_query_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
     return max_tau
 
 
+@njit(cache=True)
+def compute_protein_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
+    """Stride-1 protein version of continuous Bartlett repeat-excess factor tau_LR(Q) >= 1.0."""
+    n = q_aa.shape[0]
+    if n < 4: return 1.0
+    p_iid = _BG_COLLISION_PROB
+    inv_one_minus_p = 1.0 / (1.0 - p_iid)
+    cnt = np.zeros(20, dtype=np.float64)
+    valid_n = 0.0
+    for ii in range(n):
+        a = int(q_aa[ii])
+        if a < 20: cnt[a] += 1.0; valid_n += 1.0
+    if valid_n < 4.0: return 1.0
+    denom = valid_n + 10.0
+    H = 0.0
+    for a in range(20):
+        p = (cnt[a] + 0.5) / denom
+        H -= p * math.log(p)
+    ent_excess = max(0.0, (2.05 - H) * 2.5)
+    rep_excess = 0.0
+    eff_lag = min(max_lag, n // 2)
+    for lag in range(1, eff_lag + 1):
+        w = 1.0 - float(lag) / float(max_lag + 1)
+        matches = 0.0; pairs = 0.0
+        for ii in range(n - lag):
+            a1 = int(q_aa[ii]); a2 = int(q_aa[ii + lag])
+            if a1 < 20 and a2 < 20:
+                pairs += 1.0
+                if a1 == a2: matches += 1.0
+        if pairs >= 2.0:
+            p_match = (matches + 2.0 * p_iid) / (pairs + 2.0)
+            ex = max(0.0, (p_match - p_iid) * inv_one_minus_p)
+            rep_excess += w * 14.0 * (ex * ex)
+    return 1.0 + ent_excess + rep_excess
+
+
 @njit(parallel=True, cache=True)
-def compute_tau_batch_cpu(q_offsets: np.ndarray, q_aa_flat: np.ndarray) -> np.ndarray:
+def compute_tau_batch_cpu(q_offsets: np.ndarray, q_aa_flat: np.ndarray, is_protein: bool = False) -> np.ndarray:
     S = q_offsets.shape[0] - 1
     out = np.ones(S, dtype=np.float32)
     for si in prange(S):
-        out[si] = compute_query_bartlett_tau(q_aa_flat[q_offsets[si] : q_offsets[si + 1]])
+        sl = q_aa_flat[q_offsets[si] : q_offsets[si + 1]]
+        out[si] = compute_protein_bartlett_tau(sl) if is_protein else compute_query_bartlett_tau(sl)
+    return out
+
+
+@njit(parallel=True, cache=True)
+def compute_tau_pairs_cpu(
+    pair_q_idx: np.ndarray, pair_q_off: np.ndarray, pair_q_len: np.ndarray,
+    q_offsets: np.ndarray, q_aa_flat: np.ndarray, is_protein: bool = False,
+) -> np.ndarray:
+    """Compute per-window continuous Bartlett tau_LR directly on each aligned window (fixes contig dilution!)."""
+    P = pair_q_idx.shape[0]
+    out = np.ones(P, dtype=np.float32)
+    for k in prange(P):
+        si = int(pair_q_idx[k])
+        qs = int(q_offsets[si]) + int(pair_q_off[k])
+        Lq = int(pair_q_len[k])
+        sl = q_aa_flat[qs : qs + Lq]
+        out[k] = compute_protein_bartlett_tau(sl) if is_protein else compute_query_bartlett_tau(sl)
     return out
 
 
@@ -243,7 +319,7 @@ def _product_mgf_root(pi_qa, pi_ta, b62, pi_q3, pi_t3, m3di_sh, al: float) -> fl
 def solve_joint_product_mgf_ya_batch(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
+    t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64, is_protein=False,
 ):
     """Exact ungated continuous Product-MGF compositional adjustment for the joint channel.
     Uses pair-specific Dirichlet-shrunk AA (pqa, pta) and 3Di (pq3, pt3) compositions
@@ -276,16 +352,20 @@ def solve_joint_product_mgf_ya_batch(
         ts = int(t_offsets[ti]); te = int(t_offsets[ti + 1]); Lt = te - ts
         if Lt <= 0 or Lq <= 0: continue
 
-        best_ph = 0; best_al = -1.0
-        for ph in range(3):
-            s_al = 0.0
-            for pos in range(ph, Lq, 3): s_al += float(q_alpha_flat[qs + pos])
-            if s_al > best_al: best_al = s_al; best_ph = ph
+        step_p = 1 if is_protein else 3
+        if is_protein:
+            best_ph = 0
+        else:
+            best_ph = 0; best_al = -1.0
+            for ph in range(3):
+                s_al = 0.0
+                for pos in range(ph, Lq, 3): s_al += float(q_alpha_flat[qs + pos])
+                if s_al > best_al: best_al = s_al; best_ph = ph
 
         qa_cnt = np.zeros(20, dtype=np.float64)
         q3_cnt = np.zeros(20, dtype=np.float64)
         q_n = 0.0; al_sum = 0.0; qb_sum = 0.0
-        for pos in range(best_ph, Lq, 3):
+        for pos in range(best_ph, Lq, step_p):
             p = qs + pos
             qa_i = int(q_aa_flat[p])
             if qa_i < 20:
@@ -521,10 +601,11 @@ def solve_joint_product_mgf_ya_fast(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_bias_flat, b62, m3di, aa_bg_f64, bg3_f64,
+    is_protein: bool = False,
 ) -> np.ndarray:
     P = int(pair_q_idx.shape[0])
     if P == 0: return np.empty(0, dtype=np.float32)
-    if _EV_CPP_LIB is not None:
+    if _EV_CPP_LIB is not None and not is_protein:
         pq = np.ascontiguousarray(pair_q_idx, dtype=np.int32)
         pt = np.ascontiguousarray(pair_t_idx, dtype=np.int32)
         po = np.ascontiguousarray(pair_q_off, dtype=np.int32)
@@ -555,7 +636,7 @@ def solve_joint_product_mgf_ya_fast(
     return solve_joint_product_mgf_ya_batch(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
         q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-        t_offsets, t_aa_flat, t_3di_flat, tb_arr, b62, m3di, aa_bg_f64, bg3_f64,
+        t_offsets, t_aa_flat, t_3di_flat, tb_arr, b62, m3di, aa_bg_f64, bg3_f64, is_protein,
     )
 
 
@@ -564,13 +645,13 @@ def score_survivors_batch_numba(
     nom_idx: np.ndarray,
     pair_q: np.ndarray,
     pair_t: np.ndarray,
-    q_nt_lens: np.ndarray,
+    pair_win_len: np.ndarray,
     t_offsets: np.ndarray,
     sc_evo: np.ndarray,
     sc_jnt: np.ndarray,
     rev_evo_s: np.ndarray,
     rev_jnt_s: np.ndarray,
-    tau_per_strand: np.ndarray,
+    tau_per_pair: np.ndarray,
     lam_ya_ratio: np.ndarray,
     lam_3d_ratio: np.ndarray,
     areas_e: np.ndarray,
@@ -597,8 +678,9 @@ def score_survivors_batch_numba(
         qi = si if is_protein else (si >> 1)
         ti = int(pair_t[k])
         t_len = float(t_offsets[ti + 1] - t_offsets[ti])
-        q_len_rev = float(q_nt_lens[qi])
-        tau = float(tau_per_strand[si])
+        # Match reverse-DP window length exactly (eliminates +1.9..+8.3 nat contig bias!)
+        q_len_rev = float(pair_win_len[k])
+        tau = float(tau_per_pair[k])
         inv_sq = 1.0 / math.sqrt(max(1.0, tau))
         yr = float(lam_ya_ratio[ii])
 

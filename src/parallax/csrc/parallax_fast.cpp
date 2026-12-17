@@ -55,7 +55,7 @@ static inline void _parallax_parallel_chunks(int32_t n_items, int32_t chunk, Wor
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 7; }
+int32_t parallax_native_abi_version() { return 8; }
 
 // =============================================================================
 // 1. 32-WIDE AVX-512 INT16 (OR PORTABLE OPENMP) FUSED DUAL-CHANNEL 3-PHASE FSW DP
@@ -623,59 +623,308 @@ void fsw3_dual_int16_avx512(
 // =============================================================================
 // 2. UNGAPPED DIAGONAL EXTENSION (BIDIRECTIONAL compBias) + UNIFIED PREFILTER
 // =============================================================================
+
+
+
+// Exact float32 dual-channel DP supporting BOTH q_stride=3 (blastx 2-strand frameshift DAG)
+// and q_stride=1 (blastp native protein Smith-Waterman, 3x fewer DP cells, zero frameshift overhead).
+// Also used to rescore rare int16/fp16-saturated alignments cleanly in float32 (zero score cap).
+void fsw3_dual_fp32_scalar_cpp(
+    int32_t P,
+    const int32_t* pair_q_idx, const int32_t* pair_t_idx,
+    const int32_t* pair_q_off, const int32_t* pair_q_len,
+    const int64_t* q_offsets, const uint8_t* q_aa_flat, const uint8_t* q_3di_flat,
+    const float* q_alpha_flat, const float* q_bias_flat,
+    const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat,
+    const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
+    const float* rvq_cb, const float* b62, const float* m3di,
+    float go, float ge, float fs, float stop_pen,
+    int32_t reverse_target, int32_t compute_jnt, int32_t q_stride,
+    float* out_e, float* out_j
+) {
+    if (P <= 0) return;
+    const bool has_tb = (t_bias_flat != nullptr);
+    const int32_t qs_step = (q_stride == 1) ? 1 : 3;
+    const int32_t ring_sz = (qs_step == 1) ? 2 : 8;
+    const int32_t ring_mask = ring_sz - 1;
+    _parallax_parallel_chunks(P, 8, [&](auto&& _next) {
+        std::vector<float> He, Ie, Hj, Ij;
+        int32_t _b0, _b1;
+        while (_next(_b0, _b1))
+        for (int32_t k = _b0; k < _b1; ++k) {
+            int32_t qi = pair_q_idx[k], ti = pair_t_idx[k];
+            int64_t qs = q_offsets[qi] + pair_q_off[k];
+            int32_t Lq = pair_q_len[k];
+            int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
+            int32_t Lt = (int32_t)(te - ts);
+            if (Lq <= 0 || Lt <= 0) { out_e[k] = 0.0f; if (compute_jnt) out_j[k] = 0.0f; continue; }
+            int32_t stride = Lt + 1;
+            if ((int32_t)He.size() < ring_sz * stride) {
+                He.resize(ring_sz * stride); Ie.resize(ring_sz * stride);
+                if (compute_jnt) { Hj.resize(ring_sz * stride); Ij.resize(ring_sz * stride); }
+            }
+            std::fill(He.begin(), He.begin() + ring_sz * stride, 0.0f);
+            std::fill(Ie.begin(), Ie.begin() + ring_sz * stride, -1e9f);
+            if (compute_jnt) {
+                std::fill(Hj.begin(), Hj.begin() + ring_sz * stride, 0.0f);
+                std::fill(Ij.begin(), Ij.begin() + ring_sz * stride, -1e9f);
+            }
+            float best_e = 0.0f, best_j = 0.0f;
+            for (int32_t i = 0; i < Lq; ++i) {
+                int32_t r0 = (i + 4) & ring_mask;
+                float* Hec = He.data() + r0 * stride; float* Iec = Ie.data() + r0 * stride;
+                float* Hep1 = He.data() + ((i + 4 - qs_step) & ring_mask) * stride;
+                float* Iep1 = Ie.data() + ((i + 4 - qs_step) & ring_mask) * stride;
+                float* Hep2 = (qs_step == 3) ? (He.data() + ((i + 2) & ring_mask) * stride) : nullptr;
+                float* Hep4 = (qs_step == 3) ? (He.data() + (i & ring_mask) * stride) : nullptr;
+                float* Hjc = compute_jnt ? (Hj.data() + r0 * stride) : nullptr;
+                float* Ijc = compute_jnt ? (Ij.data() + r0 * stride) : nullptr;
+                float* Hjp1 = compute_jnt ? (Hj.data() + ((i + 4 - qs_step) & ring_mask) * stride) : nullptr;
+                float* Ijp1 = compute_jnt ? (Ij.data() + ((i + 4 - qs_step) & ring_mask) * stride) : nullptr;
+                float* Hjp2 = (compute_jnt && qs_step == 3) ? (Hj.data() + ((i + 2) & ring_mask) * stride) : nullptr;
+                float* Hjp4 = (compute_jnt && qs_step == 3) ? (Hj.data() + (i & ring_mask) * stride) : nullptr;
+
+                Hec[0] = 0.0f; Iec[0] = -1e9f;
+                if (compute_jnt) { Hjc[0] = 0.0f; Ijc[0] = -1e9f; }
+                int qa = q_aa_flat[qs + i];
+                int q3 = q_3di_flat[qs + i];
+                float al = q_alpha_flat[qs + i], om = 1.0f - al, qb = q_bias_flat[qs + i];
+                float Ee = -1e9f, Ej = -1e9f;
+
+                for (int32_t j = 1; j <= Lt; ++j) {
+                    int64_t tpos = reverse_target ? (te - j) : (ts + j - 1);
+                    int ta = t_aa_flat[tpos];
+                    float se, sj;
+                    if (qa == 20 || ta == 20) { se = stop_pen; sj = stop_pen; }
+                    else if (qa >= 20 || ta >= 20) { se = -0.25f; sj = -0.25f; }
+                    else {
+                        uint16_t rc = t_rvq_flat[tpos];
+                        se = b62[ta * 20 + qa]
+                           + rvq_cb[(rc & 15) * 20 + qa]
+                           + rvq_cb[(16 + ((rc >> 4) & 15)) * 20 + qa]
+                           + rvq_cb[(32 + ((rc >> 8) & 15)) * 20 + qa]
+                           + rvq_cb[(48 + ((rc >> 12) & 15)) * 20 + qa];
+                        if (compute_jnt && al > 0.0f) {
+                            float bv = has_tb ? (0.5f * (qb + (float)t_bias_flat[tpos] * 0.02f)) : qb;
+                            sj = om * se + al * (m3di[q3 * 20 + t_3di_flat[tpos]] - bv);
+                        } else sj = se;
+                    }
+                    float me = Hep1[j - 1];
+                    if (qs_step == 3) {
+                        me = std::max(me, std::max(Hep2[j - 1] - fs, Hep4[j - 1] - fs));
+                    }
+                    me += se;
+                    float ie = std::max(Hep1[j] - go, Iep1[j] - ge);
+                    Ee = std::max(Hec[j - 1] - go, Ee - ge);
+                    float he = std::max(0.0f, std::max(me, std::max(ie, Ee)));
+                    Hec[j] = he; Iec[j] = ie;
+                    if (he > best_e) best_e = he;
+                    if (compute_jnt) {
+                        float mj = Hjp1[j - 1];
+                        if (qs_step == 3) {
+                            mj = std::max(mj, std::max(Hjp2[j - 1] - fs, Hjp4[j - 1] - fs));
+                        }
+                        mj += sj;
+                        float ij = std::max(Hjp1[j] - go, Ijp1[j] - ge);
+                        Ej = std::max(Hjc[j - 1] - go, Ej - ge);
+                        float hj = std::max(0.0f, std::max(mj, std::max(ij, Ej)));
+                        Hjc[j] = hj; Ijc[j] = ij;
+                        if (hj > best_j) best_j = hj;
+                    }
+                }
+            }
+            out_e[k] = best_e;
+            if (compute_jnt) out_j[k] = best_j;
+        }
+    });
+}
+
+// =============================================================================
+// 2. UNIFIED 1-HIT DUAL-ALPHABET PREFILTER & TRANSIENT C++ SEED BUILDER (ABI v8)
+//    Supports DB-scaled seed weights w_m11 in {6,7,8}, w_3di in {5,6}, uint32_t
+//    target positions (zero 65535 clamp), both blastx (q_stride=3) and blastp
+//    (q_stride=1), and exact 2-pass order-independent (b1, b2) accumulation.
+// =============================================================================
+
+static inline uint32_t _hash_seed_u64(uint64_t x, uint32_t n_keys) {
+    // SplitMix64 finalizer -> uniform bucket index in [0, n_keys)
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x = x ^ (x >> 31);
+    return ((n_keys & (n_keys - 1u)) == 0u) ? (uint32_t)(x & (uint64_t)(n_keys - 1u)) : (uint32_t)(x % (uint64_t)n_keys);
+}
+
+// Compute exact seed bucket key for table `tbl` (0..3: M11 spaced shapes, 4..5: 3Di shapes)
+// at target AA array `t_aa`/`t_3di` (stride=1) or query array (stride=q_stride).
+// Returns -1 if any care position is out of bounds or invalid (AA >= 20).
+static inline int32_t _seed_key_aa(
+    const uint8_t* aa, const uint8_t* aa2m11, int32_t pos, int32_t len,
+    int32_t step, int32_t tbl, int32_t w_m11, int32_t n_m11_keys
+) {
+    // 4 spaced-seed offset patterns (care positions) for weight w in {6, 7, 8}:
+    //   tbl 0: contiguous 111111[1[1]]
+    //   tbl 1: 1101111[1[1]]   (gap at +2)
+    //   tbl 2: 1110111[1[1]]   (gap at +3)
+    //   tbl 3: 11010111[1[1]]  (gaps at +2, +4)
+    static const int8_t OFF[4][8] = {
+        {0, 1, 2, 3, 4, 5, 6, 7},
+        {0, 1, 3, 4, 5, 6, 7, 8},
+        {0, 1, 2, 4, 5, 6, 7, 8},
+        {0, 1, 3, 5, 6, 7, 8, 9},
+    };
+    const int8_t* o = OFF[tbl];
+    int32_t span = (int32_t)o[w_m11 - 1] * step;
+    if (pos + span >= len) return -1;
+    uint64_t key = 0;
+    for (int32_t c = 0; c < w_m11; ++c) {
+        uint8_t a = aa[pos + (int32_t)o[c] * step];
+        if (a >= 20) return -1;
+        key = key * 11ULL + (uint64_t)aa2m11[a];
+    }
+    if (w_m11 == 6 && n_m11_keys == 1771561) return (int32_t)key;
+    return (int32_t)_hash_seed_u64(key ^ ((uint64_t)tbl * 0x517cc1b727220a95ULL), (uint32_t)n_m11_keys);
+}
+
+static inline int32_t _seed_key_3di(
+    const uint8_t* aa, const uint8_t* s3d, int32_t pos, int32_t len,
+    int32_t step, int32_t tbl, int32_t w_3di, int32_t n_3di_keys
+) {
+    // tbl 4: contiguous 11111[1] ; tbl 5: spaced 110111[1] (gap at +2)
+    static const int8_t OFF3[2][6] = {
+        {0, 1, 2, 3, 4, 5},
+        {0, 1, 3, 4, 5, 6},
+    };
+    const int8_t* o = OFF3[tbl - 4];
+    int32_t span = (int32_t)o[w_3di - 1] * step;
+    if (pos + span >= len) return -1;
+    uint64_t key = 0;
+    for (int32_t c = 0; c < w_3di; ++c) {
+        int32_t p = pos + (int32_t)o[c] * step;
+        if (aa[p] >= 20) return -1;
+        key = key * 20ULL + (uint64_t)s3d[p];
+    }
+    if (w_3di == 5 && n_3di_keys == 3200000) return (int32_t)key;
+    return (int32_t)_hash_seed_u64(key ^ ((uint64_t)tbl * 0x9e3779b97f4a7c15ULL), (uint32_t)n_3di_keys);
+}
+
+// Fast parallel C++ two-pass transient CSR seed builder for ONE table (0..5) of a DB block.
+// Pass 1 (mode=0): counts keys into indptr[0..n_keys] (indptr has length n_keys + 1, returns total postings).
+// Pass 2 (mode=1): fills pt[tot] (uint32 tid) and pp[tot] (uint32 pos, zero 65535 clamp!) in deterministic target order.
+int64_t build_block_seed_csr_cpp(
+    int32_t n_targets,
+    const int64_t* t_offsets, const uint8_t* t_aa, const uint8_t* t_3di, const uint8_t* aa2m11,
+    int32_t tbl, int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys,
+    int32_t stride, int32_t mode,
+    int64_t* indptr, uint32_t* pt, uint32_t* pp
+) {
+    const int32_t n_keys = (tbl < 4) ? n_m11_keys : n_3di_keys;
+    const int32_t st = (stride < 1) ? 1 : stride;
+    if (mode == 0) {
+        std::vector<std::atomic<int64_t>> cnt((size_t)n_keys);
+        for (int32_t i = 0; i < n_keys; ++i) cnt[i].store(0, std::memory_order_relaxed);
+        _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
+            int32_t _b0, _b1;
+            while (_next(_b0, _b1))
+            for (int32_t ti = _b0; ti < _b1; ++ti) {
+                int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
+                int32_t Lt = (int32_t)(te - ts);
+                const uint8_t* aa = t_aa + ts;
+                const uint8_t* s3 = t_3di + ts;
+                for (int32_t pos = 0; pos < Lt; pos += st) {
+                    int32_t k = (tbl < 4)
+                        ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
+                        : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
+                    if (k >= 0) cnt[k].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+        int64_t acc = 0;
+        indptr[0] = 0;
+        for (int32_t i = 0; i < n_keys; ++i) {
+            acc += cnt[i].load(std::memory_order_relaxed);
+            indptr[i + 1] = acc;
+        }
+        return acc;
+    } else {
+        // Atomic scatter fill (order inside a posting list does not affect our 100% order-independent 2-pass prefilter!)
+        std::vector<std::atomic<int64_t>> cur((size_t)n_keys);
+        for (int32_t i = 0; i < n_keys; ++i) cur[i].store(indptr[i], std::memory_order_relaxed);
+        _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
+            int32_t _b0, _b1;
+            while (_next(_b0, _b1))
+            for (int32_t ti = _b0; ti < _b1; ++ti) {
+                int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
+                int32_t Lt = (int32_t)(te - ts);
+                const uint8_t* aa = t_aa + ts;
+                const uint8_t* s3 = t_3di + ts;
+                for (int32_t pos = 0; pos < Lt; pos += st) {
+                    int32_t k = (tbl < 4)
+                        ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
+                        : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
+                    if (k >= 0) {
+                        int64_t idx = cur[k].fetch_add(1, std::memory_order_relaxed);
+                        pt[idx] = (uint32_t)ti;
+                        pp[idx] = (uint32_t)pos;
+                    }
+                }
+            }
+        });
+        return indptr[n_keys];
+    }
+}
+
 static inline float ungapped_diag_dual(
     const uint8_t* q_aa, const uint8_t* q_3d, const float* q_al, const float* q_bi,
-    int32_t Lq, int32_t q_pos_nt,
-    const uint8_t* t_aa, const uint8_t* t_3d, const uint8_t* t_bi, int32_t Lt, int32_t t_pos,
+    int32_t q_len, int32_t q_pos, int32_t q_step,
+    const uint8_t* t_aa, const uint8_t* t_3d, const uint8_t* t_bi, int32_t t_len, int32_t t_pos,
     const float* b62, const float* m3di
 ) {
-    float sce = 0.0f, ble = 0.0f, scj = 0.0f, blj = 0.0f;
-    int32_t qi = q_pos_nt, ti = t_pos;
-    while (qi >= 0 && ti >= 0) {
-        int qa = q_aa[qi], ta = t_aa[ti];
+    float ble = 0.0f, sce = 0.0f, blj = 0.0f, scj = 0.0f;
+    int32_t qi = q_pos, tj = t_pos;
+    while (qi >= 0 && tj >= 0) {
+        int qa = q_aa[qi], ta = t_aa[tj];
         float se, sj;
         if (qa >= 20 || ta >= 20) { se = -2.0f; sj = -2.0f; }
         else {
             se = b62[ta * 20 + qa];
             float al = q_al[qi];
-            float bi = (t_bi != nullptr) ? (0.5f * (q_bi[qi] + (float)t_bi[ti] * 0.02f)) : q_bi[qi];
-            sj = (1.0f - al) * se + al * (m3di[(int)q_3d[qi] * 20 + t_3d[ti]] - bi);
+            if (al > 0.0f) {
+                float bv = (t_bi != nullptr) ? (0.5f * (q_bi[qi] + (float)t_bi[tj] * 0.02f)) : q_bi[qi];
+                sj = (1.0f - al) * se + al * (m3di[q_3d[qi] * 20 + t_3d[tj]] - bv);
+            } else sj = se;
         }
         sce += se; scj += sj;
         if (sce > ble) ble = sce;
         if (scj > blj) blj = scj;
-        if ((ble - sce > 5.5f) && (blj - scj > 5.5f)) break;
-        qi -= 3; ti -= 1;
+        if (sce < ble - 5.5f && scj < blj - 5.5f) break;
+        qi -= q_step; tj -= 1;
     }
-    sce = 0.0f; float bre = 0.0f; scj = 0.0f; float brj = 0.0f;
-    qi = q_pos_nt + 3; ti = t_pos + 1;
-    while (qi < Lq && ti < Lt) {
-        int qa = q_aa[qi], ta = t_aa[ti];
+    float bre = 0.0f, brj = 0.0f;
+    sce = 0.0f; scj = 0.0f;
+    qi = q_pos + q_step; tj = t_pos + 1;
+    while (qi < q_len && tj < t_len) {
+        int qa = q_aa[qi], ta = t_aa[tj];
         float se, sj;
         if (qa >= 20 || ta >= 20) { se = -2.0f; sj = -2.0f; }
         else {
             se = b62[ta * 20 + qa];
             float al = q_al[qi];
-            float bi = (t_bi != nullptr) ? (0.5f * (q_bi[qi] + (float)t_bi[ti] * 0.02f)) : q_bi[qi];
-            sj = (1.0f - al) * se + al * (m3di[(int)q_3d[qi] * 20 + t_3d[ti]] - bi);
+            if (al > 0.0f) {
+                float bv = (t_bi != nullptr) ? (0.5f * (q_bi[qi] + (float)t_bi[tj] * 0.02f)) : q_bi[qi];
+                sj = (1.0f - al) * se + al * (m3di[q_3d[qi] * 20 + t_3d[tj]] - bv);
+            } else sj = se;
         }
         sce += se; scj += sj;
         if (sce > bre) bre = sce;
         if (scj > brj) brj = scj;
-        if ((bre - sce > 5.5f) && (brj - scj > 5.5f)) break;
-        qi += 3; ti += 1;
+        if (sce < bre - 5.5f && scj < brj - 5.5f) break;
+        qi += q_step; tj += 1;
     }
-    float ue = ble + bre, uj = blj + brj;
-    return (ue > uj) ? ue : uj;
+    float te = ble + bre, tj_s = blj + brj;
+    return (te > tj_s) ? te : tj_s;
 }
 
-
-// =============================================================================
-// 2. UNIFIED 1-HIT DUAL-ALPHABET PREFILTER (EXACT ORDER-INDEPENDENT PARITY WITH GPU)
-//    4 spaced 6-M11 shapes (111111, 1101111, 1110111, 11010111) + 2 5-3Di shapes
-//    (11111, 110111), exact 2-pass order-independent (b1, b2) accumulation with
-//    u >= 2.0f, smooth b1 + 0.65*b2^2/(b2+2.8), and deterministic (sc, -tid) top-K.
-// =============================================================================
 struct PrefSlot {
     int32_t tid;
     int32_t seen_stamp;
@@ -697,105 +946,77 @@ void prefilter_unified_cpp(
     const float* q_alpha_flat, const float* q_bias_flat,
     const int64_t* t_offsets, const uint8_t* t_aa_flat, const uint8_t* t_3di_flat, const uint8_t* t_bias_flat,
     const float* b62, const float* m3di, const uint8_t* aa2m11,
-    const int64_t* m6_ind, const uint32_t* m6_t, const uint16_t* m6_p,
-    const int64_t* m6s_ind, const uint32_t* m6s_t, const uint16_t* m6s_p,
-    const int64_t* m6a_ind, const uint32_t* m6a_t, const uint16_t* m6a_p,
-    const int64_t* m6b_ind, const uint32_t* m6b_t, const uint16_t* m6b_p,
-    const int64_t* d5_ind, const uint32_t* d5_t, const uint16_t* d5_p,
-    const int64_t* d5s_ind, const uint32_t* d5s_t, const uint16_t* d5s_p,
+    const int64_t* m6_ind, const uint32_t* m6_t, const uint32_t* m6_p,
+    const int64_t* m6s_ind, const uint32_t* m6s_t, const uint32_t* m6s_p,
+    const int64_t* m6a_ind, const uint32_t* m6a_t, const uint32_t* m6a_p,
+    const int64_t* m6b_ind, const uint32_t* m6b_t, const uint32_t* m6b_p,
+    const int64_t* d5_ind, const uint32_t* d5_t, const uint32_t* d5_p,
+    const int64_t* d5s_ind, const uint32_t* d5s_t, const uint32_t* d5s_p,
     int32_t n_targets, int32_t top_k_out, int32_t max_df,
     float min_u_score, int32_t use_aa, int32_t use_3di,
+    int32_t w_m11, int32_t n_m11_keys, int32_t w_3di, int32_t n_3di_keys, int32_t q_stride,
     int32_t* cand_t, float* cand_s
 ) {
     if (W <= 0 || n_targets <= 0) return;
 
     const int64_t* tbl_ind[6] = {m6_ind, m6s_ind, m6a_ind, m6b_ind, d5_ind, d5s_ind};
     const uint32_t* tbl_t[6]  = {m6_t,   m6s_t,   m6a_t,   m6b_t,   d5_t,   d5s_t};
-    const uint16_t* tbl_p[6]  = {m6_p,   m6s_p,   m6a_p,   m6b_p,   d5_p,   d5s_p};
+    const uint32_t* tbl_p[6]  = {m6_p,   m6s_p,   m6a_p,   m6b_p,   d5_p,   d5s_p};
+    const int32_t qs_step = (q_stride == 1) ? 1 : 3;
 
     _parallax_parallel_chunks(W, 4, [&](auto&& _next) {
         uint32_t cap = 4096u;
         uint32_t mask = cap - 1u;
         std::vector<PrefSlot> tbl(cap);
-        for (uint32_t i = 0; i < cap; ++i) { tbl[i].tid = -1; tbl[i].seen_stamp = 0; }
-        std::vector<int32_t> touched_idx;
-        touched_idx.reserve(4096);
+        for (uint32_t i = 0; i < cap; ++i) tbl[i].seen_stamp = 0;
+        std::vector<uint32_t> touched;
+        touched.reserve(4096);
         int32_t stamp = 0;
-        uint32_t used_entries = 0;
 
-        auto grow_table = [&]() {
+        auto grow = [&]() {
             uint32_t new_cap = cap * 2u;
             uint32_t new_mask = new_cap - 1u;
             std::vector<PrefSlot> ntbl(new_cap);
-            for (uint32_t i = 0; i < new_cap; ++i) { ntbl[i].tid = -1; ntbl[i].seen_stamp = 0; }
-            touched_idx.clear();
-            for (uint32_t i = 0; i < cap; ++i) {
-                if (tbl[i].seen_stamp == stamp) {
-                    uint32_t h = _hash_tid(tbl[i].tid) & new_mask;
-                    while (ntbl[h].tid != -1) h = (h + 1u) & new_mask;
-                    ntbl[h] = tbl[i];
-                    touched_idx.push_back((int32_t)h);
-                }
+            for (uint32_t i = 0; i < new_cap; ++i) ntbl[i].seen_stamp = 0;
+            std::vector<uint32_t> ntouched;
+            ntouched.reserve(touched.size() * 2);
+            for (uint32_t idx : touched) {
+                PrefSlot s = tbl[idx];
+                uint32_t p = _hash_tid(s.tid) & new_mask;
+                while (ntbl[p].seen_stamp == stamp) p = (p + 1u) & new_mask;
+                ntbl[p] = s;
+                ntouched.push_back(p);
             }
             tbl.swap(ntbl);
+            touched.swap(ntouched);
             cap = new_cap;
             mask = new_mask;
         };
 
-        auto find_or_insert = [&](int32_t tid) -> PrefSlot* {
-            if (used_entries * 5u >= cap * 3u) grow_table();
-            uint32_t h = _hash_tid(tid) & mask;
-            while (true) {
-                PrefSlot& sl = tbl[h];
-                if (sl.seen_stamp != stamp) {
-                    sl.tid = tid; sl.seen_stamp = 0;
-                    ++used_entries;
-                    return &sl;
-                }
-                if (sl.tid == tid) return &sl;
-                h = (h + 1u) & mask;
+        auto record_pass0 = [&](int32_t tid, int32_t diag, float u) {
+            if ((uint32_t)touched.size() * 5u >= cap * 3u) grow();
+            uint32_t p = _hash_tid(tid) & mask;
+            while (tbl[p].seen_stamp == stamp && tbl[p].tid != tid) p = (p + 1u) & mask;
+            if (tbl[p].seen_stamp != stamp) {
+                tbl[p].tid = tid;
+                tbl[p].seen_stamp = stamp;
+                tbl[p].b1_diag = diag;
+                tbl[p].b1_sc = u;
+                tbl[p].b2_sc = 0.0f;
+                touched.push_back(p);
+            } else if (u > tbl[p].b1_sc || (u == tbl[p].b1_sc && diag > tbl[p].b1_diag)) {
+                tbl[p].b1_sc = u;
+                tbl[p].b1_diag = diag;
             }
         };
 
-        auto find_existing = [&](int32_t tid) -> PrefSlot* {
-            uint32_t h = _hash_tid(tid) & mask;
-            while (true) {
-                PrefSlot& sl = tbl[h];
-                if (sl.seen_stamp != stamp) return nullptr;
-                if (sl.tid == tid) return &sl;
-                h = (h + 1u) & mask;
+        auto lookup_slot = [&](int32_t tid) -> PrefSlot* {
+            uint32_t p = _hash_tid(tid) & mask;
+            while (tbl[p].seen_stamp == stamp) {
+                if (tbl[p].tid == tid) return &tbl[p];
+                p = (p + 1u) & mask;
             }
-        };
-
-        auto eval_key = [&](int t_i, int32_t pos, const uint8_t* q_aa_w, const uint8_t* q_3d_w) -> int32_t {
-            if (t_i == 0) {
-                int c0 = aa2m11[q_aa_w[pos]], c1 = aa2m11[q_aa_w[pos+3]], c2 = aa2m11[q_aa_w[pos+6]];
-                int c3 = aa2m11[q_aa_w[pos+9]], c4 = aa2m11[q_aa_w[pos+12]], c5 = aa2m11[q_aa_w[pos+15]];
-                if (c0<11 && c1<11 && c2<11 && c3<11 && c4<11 && c5<11)
-                    return ((((c0*11 + c1)*11 + c2)*11 + c3)*11 + c4)*11 + c5;
-            } else if (t_i == 1) {
-                int c0 = aa2m11[q_aa_w[pos]], c1 = aa2m11[q_aa_w[pos+3]], c3 = aa2m11[q_aa_w[pos+9]];
-                int c4 = aa2m11[q_aa_w[pos+12]], c5 = aa2m11[q_aa_w[pos+15]], c6 = aa2m11[q_aa_w[pos+18]];
-                if (c0<11 && c1<11 && c3<11 && c4<11 && c5<11 && c6<11)
-                    return ((((c0*11 + c1)*11 + c3)*11 + c4)*11 + c5)*11 + c6;
-            } else if (t_i == 2) {
-                int c0 = aa2m11[q_aa_w[pos]], c1 = aa2m11[q_aa_w[pos+3]], c2 = aa2m11[q_aa_w[pos+6]];
-                int c4 = aa2m11[q_aa_w[pos+12]], c5 = aa2m11[q_aa_w[pos+15]], c6 = aa2m11[q_aa_w[pos+18]];
-                if (c0<11 && c1<11 && c2<11 && c4<11 && c5<11 && c6<11)
-                    return ((((c0*11 + c1)*11 + c2)*11 + c4)*11 + c5)*11 + c6;
-            } else if (t_i == 3) {
-                int c0 = aa2m11[q_aa_w[pos]], c1 = aa2m11[q_aa_w[pos+3]], c3 = aa2m11[q_aa_w[pos+9]];
-                int c5 = aa2m11[q_aa_w[pos+15]], c6 = aa2m11[q_aa_w[pos+18]], c7 = aa2m11[q_aa_w[pos+21]];
-                if (c0<11 && c1<11 && c3<11 && c5<11 && c6<11 && c7<11)
-                    return ((((c0*11 + c1)*11 + c3)*11 + c5)*11 + c6)*11 + c7;
-            } else if (t_i == 4) {
-                if (q_aa_w[pos]<20 && q_aa_w[pos+3]<20 && q_aa_w[pos+6]<20 && q_aa_w[pos+9]<20 && q_aa_w[pos+12]<20)
-                    return (((((int)q_3d_w[pos]*20 + q_3d_w[pos+3])*20 + q_3d_w[pos+6])*20 + q_3d_w[pos+9])*20 + q_3d_w[pos+12]);
-            } else {
-                if (q_aa_w[pos]<20 && q_aa_w[pos+3]<20 && q_aa_w[pos+9]<20 && q_aa_w[pos+12]<20 && q_aa_w[pos+15]<20)
-                    return (((((int)q_3d_w[pos]*20 + q_3d_w[pos+3])*20 + q_3d_w[pos+9])*20 + q_3d_w[pos+12])*20 + q_3d_w[pos+15]);
-            }
-            return -1;
+            return nullptr;
         };
 
         std::vector<std::pair<float, int32_t>> top_buf;
@@ -808,67 +1029,55 @@ void prefilter_unified_cpp(
                 for (uint32_t i = 0; i < cap; ++i) tbl[i].seen_stamp = 0;
                 stamp = 1;
             }
-            touched_idx.clear();
-            used_entries = 0;
+            touched.clear();
 
-            int32_t qi = win_q_idx[wi], q_off = win_q_off[wi], q_len = win_q_len[wi];
-            int64_t qs = q_offsets[qi] + q_off;
+            int32_t qi = win_q_idx[wi];
+            int64_t qs = q_offsets[qi] + win_q_off[wi];
+            int32_t q_len = win_q_len[wi];
             const uint8_t* q_aa_w = q_aa_flat + qs;
             const uint8_t* q_3d_w = q_3di_flat + qs;
             const float* q_al_w = q_alpha_flat + qs;
             const float* q_bi_w = q_bias_flat + qs;
 
             for (int pass = 0; pass < 2; ++pass) {
-                if (pass == 1 && touched_idx.empty()) break;
-                for (int t_i = 0; t_i < 6; ++t_i) {
-                    if (t_i < 4 && !use_aa) continue;
-                    if (t_i >= 4 && !use_3di) continue;
-                    int32_t max_pos = (t_i == 0) ? (q_len - 15)
-                                    : ((t_i == 1 || t_i == 2) ? (q_len - 18)
-                                    : ((t_i == 3) ? (q_len - 21)
-                                    : ((t_i == 4) ? (q_len - 12) : (q_len - 15))));
-                    if (max_pos <= 0) continue;
-                    const int64_t* indp = tbl_ind[t_i];
-                    const uint32_t* pt = tbl_t[t_i];
-                    const uint16_t* pp = tbl_p[t_i];
-                    for (int32_t pos = 0; pos < max_pos; ++pos) {
-                        int32_t key = eval_key(t_i, pos, q_aa_w, q_3d_w);
+                for (int t_id = 0; t_id < 6; ++t_id) {
+                    if (t_id < 4 && !use_aa) continue;
+                    if (t_id >= 4 && !use_3di) continue;
+                    const int64_t* ind = tbl_ind[t_id];
+                    const uint32_t* pt_arr = tbl_t[t_id];
+                    const uint32_t* pp_arr = tbl_p[t_id];
+                    for (int32_t pos = 0; pos < q_len; ++pos) {
+                        int32_t key = (t_id < 4)
+                            ? _seed_key_aa(q_aa_w, aa2m11, pos, q_len, qs_step, t_id, w_m11, n_m11_keys)
+                            : _seed_key_3di(q_aa_w, q_3d_w, pos, q_len, qs_step, t_id, w_3di, n_3di_keys);
                         if (key < 0) continue;
-                        int64_t ls = indp[key], le = indp[key + 1];
+                        int64_t ls = ind[key], le = ind[key + 1];
                         int64_t df = le - ls;
                         if (df <= 0 || df > max_df) continue;
-                        int32_t q_aa_pos = pos / 3;
-                        for (int64_t idx = ls; idx < le; ++idx) {
-                            int32_t tid = (int32_t)pt[idx];
-                            int32_t tpos = (int32_t)pp[idx];
+                        int32_t q_aa_pos = (qs_step == 1) ? pos : (pos / 3);
+                        for (int64_t p_idx = ls; p_idx < le; ++p_idx) {
+                            int32_t tid = (int32_t)pt_arr[p_idx];
+                            int32_t tpos = (int32_t)pp_arr[p_idx];
                             int32_t diag = q_aa_pos - tpos;
                             if (pass == 0) {
                                 int64_t ts = t_offsets[tid], te = t_offsets[tid + 1];
                                 const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
-                                float u = ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
-                                                             t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di);
-                                if (u >= 2.0f) {
-                                    PrefSlot* sl = find_or_insert(tid);
-                                    if (sl->seen_stamp != stamp) {
-                                        sl->seen_stamp = stamp;
-                                        sl->b1_sc = u;
-                                        sl->b1_diag = diag;
-                                        sl->b2_sc = 0.0f;
-                                        touched_idx.push_back((int32_t)(sl - tbl.data()));
-                                    } else if (u > sl->b1_sc || (u == sl->b1_sc && diag > sl->b1_diag)) {
-                                        sl->b1_sc = u;
-                                        sl->b1_diag = diag;
-                                    }
-                                }
+                                float u = ungapped_diag_dual(
+                                    q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
+                                    t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di
+                                );
+                                if (u >= 2.0f) record_pass0(tid, diag, u);
                             } else {
-                                PrefSlot* sl = find_existing(tid);
-                                if (sl == nullptr) continue;
+                                PrefSlot* sl = lookup_slot(tid);
+                                if (sl == nullptr || sl->b1_sc < 2.8f) continue;
                                 int32_t dd = std::abs(diag - sl->b1_diag);
                                 if (dd <= 3 || dd > 60) continue;
                                 int64_t ts = t_offsets[tid], te = t_offsets[tid + 1];
                                 const uint8_t* tb_ptr = (t_bias_flat != nullptr) ? (t_bias_flat + ts) : nullptr;
-                                float u = ungapped_diag_dual(q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos,
-                                                             t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di);
+                                float u = ungapped_diag_dual(
+                                    q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, qs_step,
+                                    t_aa_flat + ts, t_3di_flat + ts, tb_ptr, (int32_t)(te - ts), tpos, b62, m3di
+                                );
                                 if (u >= 2.0f && u > sl->b2_sc) sl->b2_sc = u;
                             }
                         }
@@ -877,27 +1086,34 @@ void prefilter_unified_cpp(
             }
 
             top_buf.clear();
-            for (int32_t idx_s : touched_idx) {
-                const PrefSlot& sl = tbl[idx_s];
-                float b2 = sl.b2_sc;
-                float sc = sl.b1_sc + 0.65f * (b2 * b2) / (b2 + 2.8f);
-                if (sc >= min_u_score) top_buf.push_back({sc, sl.tid});
+            for (uint32_t idx : touched) {
+                const PrefSlot& s = tbl[idx];
+                float b2 = s.b2_sc;
+                float sc = s.b1_sc + 0.65f * (b2 * b2) / (b2 + 2.8f);
+                if (sc >= min_u_score) top_buf.emplace_back(sc, s.tid);
             }
-            int32_t* out_t = cand_t + (int64_t)wi * top_k_out;
-            float* out_s = cand_s + (int64_t)wi * top_k_out;
-            for (int32_t k = 0; k < top_k_out; ++k) { out_t[k] = -1; out_s[k] = 0.0f; }
 
+            int32_t n_valid = (int32_t)top_buf.size();
+            int32_t k_out = (n_valid < top_k_out) ? n_valid : top_k_out;
             auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
                 if (a.first != b.first) return a.first > b.first;
                 return a.second < b.second;
             };
-            int32_t nk = std::min((int32_t)top_buf.size(), top_k_out);
-            if (nk > 0) {
-                if ((int32_t)top_buf.size() > nk)
-                    std::partial_sort(top_buf.begin(), top_buf.begin() + nk, top_buf.end(), cmp);
-                else
-                    std::sort(top_buf.begin(), top_buf.end(), cmp);
-                for (int32_t k = 0; k < nk; ++k) { out_t[k] = top_buf[k].second; out_s[k] = top_buf[k].first; }
+            if (k_out > 0) {
+                if (n_valid > k_out) {
+                    std::nth_element(top_buf.begin(), top_buf.begin() + k_out, top_buf.end(), cmp);
+                }
+                std::sort(top_buf.begin(), top_buf.begin() + k_out, cmp);
+            }
+            int32_t* out_t = cand_t + (int64_t)wi * top_k_out;
+            float* out_s = cand_s + (int64_t)wi * top_k_out;
+            for (int32_t k = 0; k < k_out; ++k) {
+                out_t[k] = top_buf[k].second;
+                out_s[k] = top_buf[k].first;
+            }
+            for (int32_t k = k_out; k < top_k_out; ++k) {
+                out_t[k] = -1;
+                out_s[k] = 0.0f;
             }
         }
     });
@@ -916,10 +1132,12 @@ void fsw3_v2_traceback_batch_cpp(
     const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
     const float* rvq_cb_T, const float* b62_T, const float* m3di,
     float go, float ge, float fs, float stop_pen,
+    int32_t q_stride,
     int32_t* out_tb
 ) {
     if (P <= 0) return;
     const bool has_tb = (t_bias_flat != nullptr);
+    const int32_t qs_step = (q_stride == 1) ? 1 : 3;
     _parallax_parallel_chunks(P, 16, [&](auto&& _next) {
         std::vector<float> H_ring, I_ring;
         std::vector<uint8_t> bt;
@@ -935,7 +1153,7 @@ void fsw3_v2_traceback_batch_cpp(
             int32_t Lq = pair_q_len[k];
             int64_t ts = t_offsets[ti];
             int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
-            if (Lq < 3 || Lt < 1) continue;
+            if (Lq < qs_step || Lt < 1) continue;
 
             size_t stride = (size_t)(Lt + 1);
             size_t ring_need = 8 * stride;
@@ -952,7 +1170,7 @@ void fsw3_v2_traceback_batch_cpp(
             float best = 0.0f; int32_t bi = 0, bj = 0;
 
             for (int32_t i = 0; i < Lq; ++i) {
-                int cur = i & 7, im2 = (i - 2) & 7, im3 = (i - 3) & 7, im4 = (i - 4) & 7;
+                int cur = i & 7, im2 = (i - 2) & 7, im3 = (i - qs_step) & 7, im4 = (i - 4) & 7;
                 float* H_cur = H_ring.data() + cur * stride;
                 float* I_cur = I_ring.data() + cur * stride;
                 const float* H_m2 = H_ring.data() + im2 * stride;
@@ -970,7 +1188,7 @@ void fsw3_v2_traceback_batch_cpp(
                 const float* rr = (aa < 20) ? (rvq_cb_T + aa * 64) : nullptr;
                 const float* br = (aa < 20) ? (b62_T + aa * 20) : nullptr;
                 const float* mr = (al > 0.0f) ? (m3di + (int)q_3d[i] * 20) : nullptr;
-                const bool has_m2 = (i >= 2), has_m3 = (i >= 3), has_m4 = (i >= 4);
+                const bool has_m2 = (qs_step == 3 && i >= 2), has_m3 = (i >= qs_step), has_m4 = (qs_step == 3 && i >= 4);
 
                 if (aa < 20 && !(al > 0.0f)) {
                     for (int32_t j = 1; j <= Lt; ++j) {
@@ -1066,7 +1284,7 @@ void fsw3_v2_traceback_batch_cpp(
                         q_start = ci; t_start = cj - 1; ++alen;
                         if (q_aa[ci] == t_aa[cj - 1] && q_aa[ci] < 20) ++n_id; else ++n_mm;
                         if (code == 2 || code == 3) { ++n_fs; ++n_go; }
-                        int32_t step_i = (code == 1) ? 3 : ((code == 2) ? 2 : 4);
+                        int32_t step_i = (code == 1) ? qs_step : ((code == 2) ? 2 : 4);
                         if (ci < step_i || cj == 1) break;
                         ci -= step_i; --cj;
                     } else if (code == 4) { ++n_go; state = 4; }
@@ -1079,8 +1297,8 @@ void fsw3_v2_traceback_batch_cpp(
                 } else {
                     q_start = ci; t_start = cj - 1; ++alen;
                     bool keep_i = (packed & 0x10) != 0;
-                    if (ci < 3) break;
-                    ci -= 3; state = keep_i ? 5 : 0;
+                    if (ci < qs_step) break;
+                    ci -= qs_step; state = keep_i ? 5 : 0;
                 }
             }
             row[0] = q_start; row[1] = q_end; row[2] = t_start; row[3] = t_end;
