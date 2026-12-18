@@ -30,7 +30,7 @@ All benchmarks ran on identical hardware (1× NVIDIA H100 80GB + 32-core CPU) ag
 | Benchmark | DIAMOND `--ultra` | DIAMOND `--ultra -F 15` | MMseqs2 `-s 7.5` | NCBI `blastx` | **PARALLAX v0.9.0** |
 |---|---:|---:|---:|---:|---:|
 | **Held-Out SCOPe40 `blastx` (251 folds): Fam / SF / Fold** | 0.407 / 0.204 / 0.0003 | 0.432 / 0.220 / 0.0006 | 0.365 / 0.176 / 0.0005 | 0.408 / 0.202 / 0.0006 | **0.704 / 0.479 / 0.0286** |
-| **Held-Out SCOPe40 `blastp` (251 folds): Fam / SF / Fold (Time)** | 0.405 / 0.201 / 0.0003 (3.49 s) | — | 0.381 / 0.182 / 0.0006 (1.54 s) | — | **0.712 / 0.485 / 0.0294 (1.88 s, 531.4 q/s)** *(Foldseek-ProstT5: 0.856 / 0.672 / 0.091, 30/3 decoys, 458 s total / 455 s encoding)* |
+| **Held-Out SCOPe40 `blastp` (251 folds): Fam / SF / Fold (Time)** | 0.405 / 0.201 / 0.0003 (3.49 s) | — | 0.381 / 0.182 / 0.0006 (1.54 s) | — | **0.712 / 0.485 / 0.0294 (1.88 s, 531.4 q/s)** *(Foldseek-ProstT5: 0.856 / 0.672 / 0.091, 30/3 decoys, ~11 s on H100 GPU (8.6 s ProstT5 encode + 2.4 s search); 458 s total / 455 s with ProstT5 on 32-core CPU)* |
 | **Short Reads 150 bp Top-1 SF (Dev / Blind-1)** | 0.569 / 0.577 | 0.575 / 0.580 | 0.549 / 0.597 | 0.581 / 0.620 | **0.611 / 0.686** (F1@1e-3 0.561 / 0.605 at **100% precision**) |
 | **Long Frameshifts 2% indel (Dev / Blind-1): Non-Self SF · Cov** | 0.385 / 0.420 · 0.657 / 0.651 | 0.593 / 0.602 · 0.994 / 0.993 | 0.398 / 0.408 · 0.881 / 0.875 | 0.430 / 0.455 · 0.833 / 0.846 | 0.582 / **0.612** · **0.996 / 0.997** (**0.00% FP**) |
 | **Viral Fossils (Dev / Blind-2 Chr III): AUPRC · FP/Mb · Cov** | 0.943 / 0.760 · 0.00 · 0.591 / 0.550 | 1.000 / 0.880 · 0.00 · 0.968 / 0.818 | 0.844 / 0.799 · 0.00 · 0.601 / 0.599 | 0.973 / 0.880 · 0.00 · 0.622 / 0.607 | **1.0000 / 0.9578 · 0.000 · 0.971 / 0.861** |
@@ -145,7 +145,7 @@ Every number below is read directly from the [benchmark results JSON](benchmarks
 | **Dev SCOPe40 `blastx`** (2,000q → 23,352t incl. decoys) | Fam / SF / Fold / Twi | 0.404 / 0.195 / 0.0003 / 0.128 | 0.420 / 0.205 / 0.0003 / 0.133 | 0.365 / 0.179 / 0.0007 / 0.118 | 0.387 / 0.193 / 0.0005 / 0.126 | — | **0.633 / 0.401 / 0.0214 / 0.266** (123.8 q/s) |
 | **Dev SCOPe40 Decoys** | Queries @ 1e-3 / 1e-5 / 1e-10 | 3 / 0 / 0 | 7 / 1 / 0 | 2 / 0 / 0 | 3 / 0 / 0 | — | **1 / 0 / 0** |
 | **Blind-1 `blastx`** (1,000q → 6,658t, 251 folds) | Fam / SF / Fold (Decoys) | 0.407 / 0.204 / 0.0003 (—) | 0.432 / 0.220 / 0.0006 (7 / —) | 0.365 / 0.176 / 0.0005 (—) | 0.408 / 0.202 / 0.0006 (—) | — | **0.704 / 0.479 / 0.0286** (0 / 0) |
-| **Blind-1 `blastp`** (1,000q → 6,658t, 251 folds) | Fam / SF / Fold (Time · Decoys) | 0.405 / 0.201 / 0.0003 (3.49 s · 2/1) | — | 0.381 / 0.182 / 0.0006 (1.54 s · 0/0) | — | 0.856 / 0.672 / 0.091 (458 s total, 455 s encoding · 30/3) | **0.712 / 0.485 / 0.0294 (1.88 s · 0/0)** |
+| **Blind-1 `blastp`** (1,000q → 6,658t, 251 folds) | Fam / SF / Fold (Time · Decoys) | 0.405 / 0.201 / 0.0003 (3.49 s · 2/1) | — | 0.381 / 0.182 / 0.0006 (1.54 s · 0/0) | — | 0.856 / 0.672 / 0.091 (~11 s on H100 GPU (8.6 s encode); 458 s / 455 s on 32-core CPU · 30/3) | **0.712 / 0.485 / 0.0294 (1.88 s · 0/0)** |
 
 *Same-version v0.9.0 Dev SCOPe40 ablations:* Evolutionary-only 0.368 / 0.180 (1 decoy); default sparse CSR + soft-3Di **0.633 / 0.401** (1 decoy); optional `+` PQ-60 dense prefilter 0.636 / 0.404 (1 decoy); without Layer-3 reverse-target null 0.636 / 0.404 (28 decoys — 28× more); without Layer-2 compositional adjustment 0.634 / 0.402 (1 decoy).
 
