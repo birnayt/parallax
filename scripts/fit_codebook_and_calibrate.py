@@ -12,7 +12,7 @@ import torch
 import torch.nn.functional as F
 from parallax.engine import ParallaxModels, index, calibrate_alp, read_sequences
 from parallax.esm3di import FastESM3DiRunner
-from parallax.quantize import RVQ4x16
+from parallax.quantize import fit_rvq_4x16
 from parallax.tables import AA_BG_PROBS, BLOSUM62_NATS, protein_to_aa_idx
 
 
@@ -47,19 +47,21 @@ def main():
         res_samples.append(delta_m[::2])
 
     X_res = np.concatenate(res_samples, axis=0)
-    rvq = RVQ4x16().fit(X_res, seed=42)
+    rvq_cb = fit_rvq_4x16(X_res, seed=42, device=args.device)
     np.savez(
         args.model_dir / "codebooks.npz",
-        rvq_cb=rvq.codebooks.astype(np.float32),
+        rvq_cb=rvq_cb.astype(np.float32),
         aa_bg=aa_bg.astype(np.float32),
         b62_probs=b62_probs.astype(np.float32),
     )
 
-    models = ParallaxModels(args.model_dir, device=args.device)
+    models = ParallaxModels(args.model_dir, device=args.device, _require_scoring_version=False)
     idx = index(args.protein_fasta, args.work_dir / "cal_idx", models=models)
-    cal_evo, cal_jnt = calibrate_alp(models, idx, args.protein_fasta)
-    (args.model_dir / "alp_dual.json").write_text(json.dumps({"evo": cal_evo.to_dict(), "joint": cal_jnt.to_dict()}, indent=2))
-    print(f"Saved codebooks.npz & alp_dual.json to {args.model_dir}: evo={cal_evo.to_dict()}, joint={cal_jnt.to_dict()}")
+    alp = calibrate_alp(
+        args.protein_fasta, target_index=idx, model_dir=args.model_dir,
+        device=args.device, save_to_model_dir=True,
+    )
+    print(f"Saved codebooks.npz & alp_dual.json to {args.model_dir}: {json.dumps(alp)}")
 
 
 if __name__ == "__main__":

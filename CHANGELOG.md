@@ -2,6 +2,12 @@
 
 All notable changes to PARALLAX (`parallax-align`). Benchmarks for the current release are in the [README](README.md).
 
+## v0.9.0 (2026-12-17)
+
+- Bayesian soft-3Di scoring (`w = 0.58`, `int8` at `1/16` nat, ABI v9): Blind-1 unseen-fold `blastx` SF `0.4461 -> 0.4785` (+3.24 pp), Fold `2.38x`; `blastp` SF `0.4497 -> 0.4853` (+3.56 pp), Fold `2.23x`; Dev SCOPe40 decoys `10 -> 1`; Dev EVE AUPRC `1.0000` (`0` FP/Mb); Blind-2 EVE recall `0.84 -> 0.88`.
+- Zero-dead-posting `max_df` CSR filtering cuts Swiss-Prot transient CSR RAM `9.882 -> 6.770 GB` (-31.5%); 10,000q throughput `53.9 -> 70.0 q/s` (`1.30x`); outer-loop multi-block × multi-chunk streaming (`1x` CSR build/block, `0` leaks).
+- Fixed empirical `idx.bg3` joint entropy, `(qi, ti, canon_win_off)` Layer-3 grouping, frame-aware `blastx` diagonal, `scoring_version = 9` guard, and `scripts/fit_codebook_and_calibrate.py`. Unchanged `esm3di.pt` preserves `.pxdb` index compatibility.
+
 ## v0.8.0 — 2026-12-17
 
 Production-scale and calibration release.

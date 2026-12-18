@@ -53,6 +53,7 @@ def _blastp_chunk_against_block(
     use_joint_channel: bool, use_dense_prefilter: bool,
     use_layer2_comp: bool, use_layer3_rev: bool,
     q_gpu: dict | None, use_gpu: bool, t_accum: dict,
+    q_3di_prof: np.ndarray | None = None,
 ) -> list[list[dict]]:
     Nq = len(q_names)
     per_q_hits: list[list[dict]] = [[] for _ in range(Nq)]
@@ -105,7 +106,7 @@ def _blastp_chunk_against_block(
     pair_q = win_q_idx[w_ids].astype(np.int32)
     pair_t = cand_t[valid_m].astype(np.int32)
 
-    if use_dense_prefilter and use_joint_channel and blk.n_targets > 0:
+    if use_dense_prefilter and use_joint_channel and q_pooled is not None and blk.n_targets > 0:
         wn = np.linalg.norm(q_pooled, axis=1)
         valid_f = wn > 1e-6
         if valid_f.any():
@@ -135,7 +136,7 @@ def _blastp_chunk_against_block(
     t2 = time.perf_counter()
     cpu_arrs = {
         "q_offsets": s_offsets, "q_aa": q_aa_flat, "q_3di": q_3di_flat,
-        "q_alpha": q_alpha_joint, "q_bias": q_bias,
+        "q_alpha": q_alpha_joint, "q_bias": q_bias, "q_3di_prof": q_3di_prof,
         "t_offsets": ha["t_offsets"], "t_aa": ha["t_aa"], "t_3di": ha["t_3di"],
         "t_rvq": ha["t_rvq"], "t_bias": ha["t_bias"],
     }
@@ -151,6 +152,7 @@ def _blastp_chunk_against_block(
             ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
             models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
             CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, rev_t, use_joint_channel, q_stride=1,
+            q_3di_prof_flat=q_3di_prof,
         )
 
     sc_evo, sc_jnt = _score_p(pair_q, pair_t, pair_off, pair_len, False)
@@ -193,22 +195,22 @@ def _blastp_chunk_against_block(
     t3 = time.perf_counter()
     tau_per_pair = compute_tau_pairs_cpu(pair_q, pair_off, pair_len, s_offsets, q_aa_flat, True)
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
-    ev_nm = bonf * cal_e.K0 * areas_e[pair_q] * np.exp(-np.minimum(700.0, (cal_e.lam0 * inv_sq_tau) * sc_evo))
+    ev_nm_e = bonf * cal_e.K0 * areas_e[pair_q] * np.exp(-np.minimum(700.0, (cal_e.lam0 * inv_sq_tau) * sc_evo))
     if use_joint_channel:
-        ev_nm = np.minimum(ev_nm, bonf * cal_j.K0 * areas_j[pair_q] * np.exp(-np.minimum(700.0, (cal_j.lam0 * inv_sq_tau) * sc_jnt)))
+        ev_nm_j = bonf * cal_j.K0 * areas_j[pair_q] * np.exp(-np.minimum(700.0, (cal_j.lam0 * inv_sq_tau) * sc_jnt))
+        ev_nm = np.minimum(ev_nm_e, ev_nm_j)
+    else:
+        ev_nm_j = None
+        ev_nm = ev_nm_e
     nom_idx = np.nonzero(ev_nm <= evalue)[0].astype(np.int64)
     t_accum["n_nom_survivors"] += len(nom_idx)
     if len(nom_idx) == 0:
         t_accum["t_evalue_s"] += time.perf_counter() - t3
         return per_q_hits
 
+    # Exact monotone 2-stage cascade: Layer-2 compositional adjustment (lambda_final <= lam0)
+    # first, dropping pairs with E_L2 > evalue before running Layer-3 reverse DP (delta_rev >= 0).
     s_pq = pair_q[nom_idx]; s_pt = pair_t[nom_idx]; s_po = pair_off[nom_idx]; s_pl = pair_len[nom_idx]
-    if use_layer3_rev:
-        rev_evo_s, rev_jnt_s = _score_p(s_pq, s_pt, s_po, s_pl, True)
-    else:
-        rev_evo_s = np.zeros(len(nom_idx), dtype=np.float32)
-        rev_jnt_s = np.zeros(len(nom_idx), dtype=np.float32)
-
     if use_layer2_comp:
         lam_ya_ratio = solve_yu_altschul_batch_fast(
             s_pq, s_pt, s_po, s_pl, s_offsets, q_aa_flat,
@@ -216,16 +218,38 @@ def _blastp_chunk_against_block(
             BLOSUM62_NATS, models.aa_bg, 1.0, True,
         )
         if use_joint_channel:
-            lam_3d_ratio = solve_joint_product_mgf_ya_fast(
-                s_pq, s_pt, s_po, s_pl, s_offsets, q_aa_flat, q_3di_flat,
-                q_alpha_joint, q_bias, ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
-                BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, True,
-            )
+            lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
+            j_need = np.nonzero(ev_nm_j[nom_idx] <= evalue)[0]
+            if len(j_need) > 0:
+                lam_3d_ratio[j_need] = solve_joint_product_mgf_ya_fast(
+                    s_pq[j_need], s_pt[j_need], s_po[j_need], s_pl[j_need], s_offsets, q_aa_flat, q_3di_flat,
+                    q_alpha_joint, q_bias, ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
+                    BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), idx.bg3, True,
+                )
         else:
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
+        s_inv = inv_sq_tau[nom_idx]
+        ev_l2_e = bonf * cal_e.K0 * areas_e[s_pq] * np.exp(-np.minimum(700.0, np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64)))
+        if use_joint_channel:
+            ev_l2_j = bonf * cal_j.K0 * areas_j[s_pq] * np.exp(-np.minimum(700.0, np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64)))
+            l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
+        else:
+            l2_keep = np.nonzero(ev_l2_e <= evalue)[0]
+        if len(l2_keep) == 0:
+            t_accum["t_evalue_s"] += time.perf_counter() - t3
+            return per_q_hits
+        nom_idx = nom_idx[l2_keep]
+        s_pq = s_pq[l2_keep]; s_pt = s_pt[l2_keep]; s_po = s_po[l2_keep]; s_pl = s_pl[l2_keep]
+        lam_ya_ratio = lam_ya_ratio[l2_keep]; lam_3d_ratio = lam_3d_ratio[l2_keep]
     else:
         lam_ya_ratio = np.ones(len(nom_idx), dtype=np.float32)
         lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
+
+    if use_layer3_rev:
+        rev_evo_s, rev_jnt_s = _score_p(s_pq, s_pt, s_po, s_pl, True)
+    else:
+        rev_evo_s = np.zeros(len(nom_idx), dtype=np.float32)
+        rev_jnt_s = np.zeros(len(nom_idx), dtype=np.float32)
 
     ev_arr, bits_arr, chj_arr = score_survivors_batch_numba(
         nom_idx, pair_q, pair_t, pair_len, ha["t_offsets"],
@@ -274,6 +298,7 @@ def _blastp_chunk_against_block(
                     ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
                     models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                     CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, q_stride=1,
+                    q_3di_prof_flat=q_3di_prof,
                 )
         for idx_r, (qi, loc_ti, ev, bits, k, ch_j) in enumerate(fin_meta):
             tb = tb_all[idx_r]
@@ -310,7 +335,7 @@ def blastp(
     outfmt: str | list[str] | tuple[str, ...] | None = None,
     chunk_aa: int = DEFAULT_CHUNK_NT // 3,
     use_joint_channel: bool = True,
-    use_dense_prefilter: bool = True,
+    use_dense_prefilter: bool = False,
     use_layer2_comp: bool = True,
     use_layer3_rev: bool = True,
     return_hits: bool = True,
@@ -346,14 +371,24 @@ def blastp(
             q_aa_lens = np.array([len(a) for a in aa_list], dtype=np.int32)
 
             te0 = time.perf_counter()
-            s3_t1, _, cf_l, _, q_pooled = models.runner.encode_aa_list(aa_list, need_pssm=False, need_pooled=True)
+            want_pool = bool(use_dense_prefilter and use_joint_channel)
+            if use_joint_channel:
+                s3_t1, _, _, _, q_pooled, prof_l = models.runner.encode_aa_list(
+                    aa_list, need_pssm=False, need_pooled=want_pool, need_3di_prof=True,
+                )
+            else:
+                s3_t1, _, _, _, q_pooled = models.runner.encode_aa_list(aa_list, need_pssm=False, need_pooled=want_pool)
+                prof_l = None
             s_offsets = np.zeros(Nq + 1, dtype=np.int64)
             if Nq > 0:
                 np.cumsum(q_aa_lens, out=s_offsets[1:])
             q_aa_flat = np.concatenate(aa_list) if Nq else np.empty(0, dtype=np.uint8)
             q_3di_flat = np.concatenate(s3_t1) if Nq else np.empty(0, dtype=np.uint8)
-            q_conf_flat = np.concatenate(cf_l) if Nq else np.empty(0, dtype=np.float32)
-            q_alpha_joint = (CALIBRATED_W_3DI_MAX * q_conf_flat).astype(np.float32) if use_joint_channel else np.zeros_like(q_conf_flat)
+            q_3di_prof = np.ascontiguousarray(np.concatenate(prof_l, axis=0), dtype=np.int8) if (prof_l is not None and len(q_aa_flat) > 0) else None
+            q_alpha_joint = (
+                np.full(len(q_aa_flat), CALIBRATED_W_3DI_MAX, dtype=np.float32)
+                if use_joint_channel else np.zeros(len(q_aa_flat), dtype=np.float32)
+            )
             q_alpha_zero = np.zeros_like(q_alpha_joint)
             q_bias = compute_3di_comp_bias_cpu(s_offsets, q_aa_flat, q_3di_flat, MAT3DI_NATS, 20, 0.95, 1)
             t_accum["t_encode_s"] += time.perf_counter() - te0
@@ -371,6 +406,8 @@ def blastp(
                     "q_alpha": torch.from_numpy(q_alpha_joint).to(dev),
                     "q_bias": torch.from_numpy(q_bias).to(dev),
                 }
+                if q_3di_prof is not None:
+                    q_gpu["q_3di_prof"] = torch.from_numpy(q_3di_prof).to(dev)
 
             chunk_hits: list[list[dict]] = [[] for _ in range(Nq)]
             multi_block = len(idx.blocks) > 1
@@ -379,6 +416,7 @@ def blastp(
                     q_names, q_aa_lens, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_zero, q_bias,
                     q_pooled, areas_e, areas_j, blk, idx, models, evalue, max_target_seqs,
                     use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev, q_gpu, use_gpu, t_accum,
+                    q_3di_prof=q_3di_prof,
                 )
                 for qi in range(Nq):
                     if bh[qi]:

@@ -26,6 +26,7 @@ CALIBRATED_GO = 3.8
 CALIBRATED_GE = 0.55
 CALIBRATED_FS = 4.2
 CALIBRATED_STOP_PEN = -1.8
+PROF_3DI_SCALE = 16.0  # Exact power-of-2 int8 quantization scale (1/16 nat, [-7.94, +7.94] nats; zero clipping)
 
 # Standard NCBI genetic code AA strings in Base1/Base2/Base3 (TCAG) order
 _NCBI_TCAG_TABLES: dict[int, str] = {
@@ -103,6 +104,10 @@ MAT3DI_NATS = np.array([
     [ 0.4790, -3.2420,  0.2512, -0.7786,  1.6948,  0.7643, -0.5850,  1.4731,  2.2460, -3.1875,  1.4127, -1.9358, -0.7483, -0.0197, -0.6946, -2.9660,  1.3023, -2.7855,  4.4557, -0.1450],
     [ 0.6869, -1.2795, -0.3401,  2.2217, -0.4893, -0.7006,  1.7782, -0.7403,  0.0589, -2.0216, -1.9015, -0.3077, -0.8905, -0.3112,  0.3977, -1.3657, -0.2445, -2.0177, -0.1450,  4.1556],
 ], dtype=np.float32)
+
+# Precomputed exp(MAT3DI_NATS) for exact Bayesian query-side posterior marginalization:
+# s_3(i, b) = log(sum_a p_3(i, a) * exp(MAT3DI_NATS[a, b]))
+EXP_MAT3DI_NATS = np.ascontiguousarray(np.exp(MAT3DI_NATS.astype(np.float64)), dtype=np.float32)
 
 BLOSUM62_HALFBITS = np.array([
     [ 4, 0,-2,-1,-2, 0,-2,-1,-1,-1,-1,-2,-1,-1,-1, 1, 0, 0,-3,-2],

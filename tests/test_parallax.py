@@ -442,7 +442,7 @@ def test_issue2_symmetric_stop_penalty_across_all_kernels():
     for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
         if lib is not None:
             fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
-            assert int(fn()) == 8
+            assert int(fn()) == 9
     # Also verify CUDA DP stop-codon symmetry when GPU is available
     import torch
     if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
@@ -474,7 +474,7 @@ def test_native_loader_search_order_and_abi_guard():
     assert len(paths) >= 2
     assert paths[0].parent.name == "parallax"
     assert paths[-1].parent.name == "_native"
-    assert NATIVE_ABI_VERSION == 8
+    assert NATIVE_ABI_VERSION == 9
     lib = load_native_cpu_lib()
     if lib is not None:
         assert loaded_cpu_lib_path() in paths
@@ -700,3 +700,134 @@ def test_v08_block_fingerprint_detects_changed_inputs():
     fp_diff_blk = _block_fingerprint([("a", "ACDE"), ("b", "FGHI")], 2000, "sha_a")
     fp_diff_mod = _block_fingerprint([("a", "ACDE"), ("b", "FGHI")], 1000, "sha_b")
     assert fp1 == fp2 and len({fp1, fp_diff_seq, fp_diff_blk, fp_diff_mod}) == 4
+
+def test_v09_soft3di_profile_dp_and_traceback_parity():
+    """Verify int8 (1/16 nat) Bayesian soft-3Di profile DP & traceback match across CUDA, C++, and Numba."""
+    import torch
+    from parallax.tables import EXP_MAT3DI_NATS, PROF_3DI_SCALE
+    assert PROF_3DI_SCALE == 16.0
+    # One-hot posterior recovers exact MAT3DI_NATS without int8 clipping (max=4.50 -> 72 <= 127)
+    eye = np.eye(20, dtype=np.float32)
+    prof_eye = np.clip(np.rint(np.log(eye @ EXP_MAT3DI_NATS) * PROF_3DI_SCALE), -127, 127).astype(np.int8)
+    assert np.max(np.abs(prof_eye.astype(np.float32) / PROF_3DI_SCALE - MAT3DI_NATS)) < 0.04
+
+    rng = np.random.default_rng(9091)
+    Nq, Nt = 6, 6
+    ql = rng.integers(90, 180, size=Nq); tl = rng.integers(40, 90, size=Nt)
+    qo = np.zeros(Nq + 1, np.int64); qo[1:] = np.cumsum(ql)
+    to = np.zeros(Nt + 1, np.int64); to[1:] = np.cumsum(tl)
+    qa = rng.integers(0, 21, int(qo[-1]), np.uint8); q3 = rng.integers(0, 20, int(qo[-1]), np.uint8)
+    qprof = rng.integers(-60, 75, (int(qo[-1]), 20), np.int8)
+    qal = np.full(int(qo[-1]), 0.58, dtype=np.float32)
+    qbi = rng.uniform(0.0, 0.3, int(qo[-1])).astype(np.float32)
+    ta = rng.integers(0, 20, int(to[-1]), np.uint8); t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
+    trvq = rng.integers(0, 65536, int(to[-1]), np.uint16)
+    tbi = rng.integers(0, 20, int(to[-1]), np.uint8)
+    rvq_cb = rng.normal(0.0, 0.2, (4, 16, 20)).astype(np.float32)
+    pq = np.repeat(np.arange(Nq, dtype=np.int32), Nt); pt = np.tile(np.arange(Nt, dtype=np.int32), Nq)
+    po = np.zeros(len(pq), np.int32); pl = ql[pq].astype(np.int32)
+
+    for qs in (3, 1):
+        _, sj_cp = fsw3_dual_score_batch_cpu(
+            pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi,
+            rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, False, True,
+            q_stride=qs, q_3di_prof_flat=qprof,
+        )
+        sj_nb = fsw3_score_batch_numba(
+            pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi,
+            rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8, False, qs, qprof,
+        )
+        tol = 1.0 if qs == 3 else 1e-4
+        assert float(np.max(np.abs(sj_cp - sj_nb))) < tol
+        tb_cp = fsw3_traceback_batch_fast(
+            pq[:6], pt[:6], po[:6], pl[:6], qo, qa, q3, qal, qbi, to, ta, t3, trvq, tbi,
+            rvq_cb, BLOSUM62_NATS, MAT3DI_NATS, 3.8, 0.55, 4.2, -1.8,
+            q_stride=qs, q_3di_prof_flat=qprof,
+        )
+        if torch.cuda.is_available() and _CUDA_LIB is not None:
+            qg = {
+                "s_offsets": torch.from_numpy(qo).cuda(), "q_aa": torch.from_numpy(qa).cuda(),
+                "q_3di": torch.from_numpy(q3).cuda(), "q_alpha": torch.from_numpy(qal).cuda(),
+                "q_bias": torch.from_numpy(qbi).cuda(), "q_3di_prof": torch.from_numpy(qprof).cuda(),
+            }
+            tg = {
+                "t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(ta).cuda(),
+                "t_3di": torch.from_numpy(t3).cuda(), "t_rvq": torch.from_numpy(trvq.view(np.int16)).cuda(),
+                "t_bias": torch.from_numpy(tbi).cuda(),
+            }
+            _, sj_cu = fsw3_dual_score_batch_cuda(
+                pq, pt, po, pl, qg, tg, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                3.8, 0.55, 4.2, -1.8, False, True, q_stride=qs,
+            )
+            assert float(np.max(np.abs(sj_nb - sj_cu))) < 0.25
+            tb_cu = fsw3_traceback_batch_cuda(
+                pq[:6], pt[:6], po[:6], pl[:6], qg, tg, to, rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
+                3.8, 0.55, 4.2, -1.8, True, q_stride=qs,
+            )
+            assert np.array_equal(tb_cp, tb_cu)
+
+
+def test_v09_blastp_cpp_numba_product_mgf_parity():
+    """Verify blastp (is_protein=True) and blastx (constant alpha with stops) C++ vs Numba MGF parity."""
+    rng = np.random.default_rng(9092)
+    Nq, Nt = 6, 6
+    ql = rng.integers(60, 180, size=Nq); tl = rng.integers(40, 120, size=Nt)
+    qo = np.zeros(Nq + 1, np.int64); qo[1:] = np.cumsum(ql)
+    to = np.zeros(Nt + 1, np.int64); to[1:] = np.cumsum(tl)
+    qa = rng.integers(0, 21, int(qo[-1]), np.uint8)
+    q3 = rng.integers(0, 20, int(qo[-1]), np.uint8)
+    qal = np.full(int(qo[-1]), 0.58, dtype=np.float32)
+    qbi = rng.uniform(0.0, 0.3, int(qo[-1])).astype(np.float32)
+    ta = rng.integers(0, 20, int(to[-1]), np.uint8); t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
+    tbi = rng.integers(0, 20, int(to[-1]), np.uint8)
+    bg3 = np.full(20, 0.05, dtype=np.float64); bg3[17] = 0.25; bg3 /= bg3.sum()
+    pq = np.repeat(np.arange(Nq, dtype=np.int32), Nt); pt = np.tile(np.arange(Nt, dtype=np.int32), Nq)
+    po = np.zeros(len(pq), np.int32); pl = ql[pq].astype(np.int32)
+    for is_prot in (True, False):
+        r_nb = solve_joint_product_mgf_ya_batch(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3, is_prot)
+        r_cp = solve_joint_product_mgf_ya_fast(pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tbi, BLOSUM62_NATS, MAT3DI_NATS, AA_BG_PROBS.astype(np.float64), bg3, is_prot)
+        assert float(np.max(np.abs(r_nb - r_cp))) < 1e-5
+
+
+def test_v09_zero_dead_posting_csr_and_empirical_entropy():
+    """Verify build_block_seed_csr drops cnt > max_df buckets in Pass 0 and empirical bg3 updates joint entropy."""
+    from parallax.prefilter import build_block_seed_csr, _build_single_table_numba, _M11_OFFS, _T3D_OFFS, AA_TO_M11
+    from parallax.evalue import _compute_analytical_joint_entropy
+    # Repeated helix-like target forces one 3Di bucket over max_df=10
+    ta = np.zeros(100, dtype=np.uint8)
+    t3 = np.full(100, 17, dtype=np.uint8)
+    to = np.array([0, 100], dtype=np.int64)
+    csr = build_block_seed_csr(to, ta, t3, block_total_aa=100, seed_params=(6, 11**6, 5, 20**5, 10))
+    assert int(np.diff(csr["d5_ind"]).max()) <= 10 and len(csr["d5_t"]) == 0
+    ind_nb, pt_nb, _ = _build_single_table_numba(to, ta, t3, AA_TO_M11, 4, 6, 11**6, 5, 20**5, 1, _M11_OFFS, _T3D_OFFS, 10)
+    assert np.array_equal(csr["d5_ind"], ind_nb) and len(pt_nb) == 0
+    bg3_emp = np.array([0.02, 0.02, 0.26, 0.02, 0.01, 0.01, 0.02, 0.02, 0.02, 0.08, 0.01, 0.01, 0.08, 0.02, 0.02, 0.08, 0.01, 0.27, 0.01, 0.01], dtype=np.float64)
+    assert _compute_analytical_joint_entropy(0.58, bg3=bg3_emp) > JOINT_REL_ENTROPY_NATS + 0.2
+
+def test_v09_stale_alp_scoring_version_rejected(tmp_path):
+    """Verify ParallaxModels rejects stale alp_dual.json without scoring_version=9."""
+    import json
+    import torch
+    from transformers import EsmConfig
+    from parallax.esm3di import ParallaxESM3Di
+    from parallax.engine import ParallaxModels
+    mdir = tmp_path / "m"
+    mdir.mkdir()
+    cfg = EsmConfig(vocab_size=33, hidden_size=32, num_hidden_layers=1, num_attention_heads=2, intermediate_size=64, max_position_embeddings=64, token_dropout=False)
+    cfg.save_pretrained(mdir)
+    m = ParallaxESM3Di(str(mdir), from_pretrained_backbone=False)
+    torch.save(m.state_dict(), mdir / "esm3di.pt")
+    (mdir / "config.json").write_text(json.dumps({"repo_name": "tiny", "aa_map": list(range(22)), "cls_id": 0, "eos_id": 2, "pad_id": 1, "mask_id": 32}))
+    (mdir / "esm_config.json").write_text(cfg.to_json_string())
+    np.savez(mdir / "codebooks.npz", rvq_cb=np.zeros((4, 16, 20), dtype=np.float32))
+    # Legacy v0.8.0 alp_dual.json missing scoring_version
+    dummy_cal = {"lam0": 0.43, "K0": 3e-5, "fs_pen": 4.2, "h_entropy": 0.30, "lam_rev": 1.04, "K_rev": 0.04}
+    (mdir / "alp_dual.json").write_text(json.dumps({"evo": dummy_cal, "joint": dummy_cal}))
+    with pytest.raises(RuntimeError, match="scoring_version"):
+        ParallaxModels(mdir, device="cpu", quiet=True)
+    # Valid scoring_version=9 succeeds
+    (mdir / "alp_dual.json").write_text(json.dumps({"scoring_version": 9, "evo": dummy_cal, "joint": dummy_cal}))
+    pm = ParallaxModels(mdir, device="cpu", quiet=True)
+    assert pm.cal_joint.lam0 == 0.43
+
+

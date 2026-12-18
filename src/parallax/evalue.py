@@ -57,22 +57,30 @@ def _compute_analytical_b62_entropy() -> float:
     return float(np.sum(p_hom * (lam * BLOSUM62_NATS)))
 
 
-def _compute_analytical_joint_entropy(alpha: float = 0.58) -> float:
+def _compute_analytical_joint_entropy(
+    alpha: float = 0.58,
+    bg3: np.ndarray | None = None,
+) -> float:
     bg_a = AA_BG_PROBS.astype(np.float64)
-    bg_3 = np.full(20, 0.05, dtype=np.float64)
+    if bg3 is None:
+        bg_3 = np.full(20, 0.05, dtype=np.float64)
+    else:
+        bg_3 = np.asarray(bg3, dtype=np.float64).copy()
+        bg_3 = np.maximum(bg_3, 1e-12); bg_3 /= bg_3.sum()
+    m3_mat = MAT3DI_NATS
     om = 1.0 - alpha
     lo, hi = 0.02, 3.0
     for _ in range(48):
         mid = 0.5 * (lo + hi)
         ma = float(np.sum((bg_a[:, None] * bg_a[None, :]) * np.exp(mid * om * BLOSUM62_NATS)))
-        m3 = float(np.sum((bg_3[:, None] * bg_3[None, :]) * np.exp(mid * alpha * MAT3DI_NATS)))
+        m3 = float(np.sum((bg_3[:, None] * bg_3[None, :]) * np.exp(mid * alpha * m3_mat)))
         if ma * m3 > 1.0: hi = mid
         else: lo = mid
     lam = 0.5 * (lo + hi)
     wa = (bg_a[:, None] * bg_a[None, :]) * np.exp(lam * om * BLOSUM62_NATS)
-    w3 = (bg_3[:, None] * bg_3[None, :]) * np.exp(lam * alpha * MAT3DI_NATS)
+    w3 = (bg_3[:, None] * bg_3[None, :]) * np.exp(lam * alpha * m3_mat)
     ha = float(np.sum(wa * (lam * om * BLOSUM62_NATS)) / max(1e-12, float(np.sum(wa))))
-    h3 = float(np.sum(w3 * (lam * alpha * MAT3DI_NATS)) / max(1e-12, float(np.sum(w3))))
+    h3 = float(np.sum(w3 * (lam * alpha * m3_mat)) / max(1e-12, float(np.sum(w3))))
     return ha + h3
 
 
@@ -359,7 +367,9 @@ def solve_joint_product_mgf_ya_batch(
             best_ph = 0; best_al = -1.0
             for ph in range(3):
                 s_al = 0.0
-                for pos in range(ph, Lq, 3): s_al += float(q_alpha_flat[qs + pos])
+                for pos in range(ph, Lq, 3):
+                    if int(q_aa_flat[qs + pos]) < 20:
+                        s_al += float(q_alpha_flat[qs + pos])
                 if s_al > best_al: best_al = s_al; best_ph = ph
 
         qa_cnt = np.zeros(20, dtype=np.float64)
@@ -389,7 +399,7 @@ def solve_joint_product_mgf_ya_batch(
             ta_i = int(t_aa_flat[j])
             if ta_i < 20:
                 ta_cnt[ta_i] += 1.0
-                t3_cnt[int(t_3di_flat[j])] += 1.0
+                t3_cnt[int(t_3di_flat[j]) & 0x1F] += 1.0
                 t_n += 1.0
                 if has_tb: tb_sum += float(t_bias_flat[j]) * 0.02
         if t_n <= 0.0: continue
@@ -554,7 +564,7 @@ if _lib is not None:
                 _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
                 _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
                 _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p, _ctypes.c_void_p,
-                _ctypes.c_void_p,
+                _ctypes.c_int32, _ctypes.c_void_p,
             ]
             _lib.solve_joint_product_mgf_ya_cpp.restype = None
             _EV_CPP_LIB = _lib
@@ -605,7 +615,7 @@ def solve_joint_product_mgf_ya_fast(
 ) -> np.ndarray:
     P = int(pair_q_idx.shape[0])
     if P == 0: return np.empty(0, dtype=np.float32)
-    if _EV_CPP_LIB is not None and not is_protein:
+    if _EV_CPP_LIB is not None:
         pq = np.ascontiguousarray(pair_q_idx, dtype=np.int32)
         pt = np.ascontiguousarray(pair_t_idx, dtype=np.int32)
         po = np.ascontiguousarray(pair_q_off, dtype=np.int32)
@@ -629,7 +639,7 @@ def solve_joint_product_mgf_ya_fast(
             P, pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
             qo.ctypes.data, qa.ctypes.data, q3.ctypes.data, qal.ctypes.data, qbi.ctypes.data,
             to.ctypes.data, ta.ctypes.data, t3.ctypes.data, tb_ptr,
-            b2.ctypes.data, m3.ctypes.data, bga.ctypes.data, bg3.ctypes.data, out.ctypes.data,
+            b2.ctypes.data, m3.ctypes.data, bga.ctypes.data, bg3.ctypes.data, 1 if is_protein else 0, out.ctypes.data,
         )
         return out
     tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)

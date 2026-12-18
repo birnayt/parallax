@@ -109,7 +109,7 @@ def _seed_key_3di_nb(aa, s3d, pos, length, step, tbl, w_3di, n_3di_keys, t3d_off
         p = pos + int(t3d_offs[t3, c]) * step
         if int(aa[p]) >= 20:
             return np.int32(-1)
-        key = key * np.uint64(20) + np.uint64(s3d[p])
+        key = key * np.uint64(20) + np.uint64(int(s3d[p]) & 0x1F)
     if w_3di == 5 and n_3di_keys == 3200000:
         return np.int32(key)
     return _hash_seed_u64_nb(key ^ (np.uint64(tbl) * np.uint64(0x9e3779b97f4a7c15)), n_3di_keys)
@@ -117,7 +117,7 @@ def _seed_key_3di_nb(aa, s3d, pos, length, step, tbl, w_3di, n_3di_keys, t3d_off
 
 @njit(cache=True)
 def _build_single_table_numba(
-    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs
+    t_offsets, t_aa, t_3di, aa2m11, tbl, w_m11, n_m11_keys, w_3di, n_3di_keys, stride, m11_offs, t3d_offs, max_df=0
 ):
     n_t = t_offsets.shape[0] - 1
     n_keys = n_m11_keys if tbl < 4 else n_3di_keys
@@ -137,7 +137,10 @@ def _build_single_table_numba(
     ind = np.empty(n_keys + 1, dtype=np.int64)
     ind[0] = 0
     for i in range(n_keys):
-        ind[i + 1] = ind[i] + cnt[i]
+        c = cnt[i]
+        if max_df > 0 and c > max_df:
+            c = 0
+        ind[i + 1] = ind[i] + c
     tot = int(ind[n_keys])
     pt = np.empty(tot, dtype=np.uint32)
     pp = np.empty(tot, dtype=np.uint32)
@@ -151,7 +154,7 @@ def _build_single_table_numba(
                 if tbl < 4 else
                 _seed_key_3di_nb(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys, t3d_offs)
             )
-            if k >= 0:
+            if k >= 0 and ind[k + 1] > ind[k]:
                 idx = cur[k]; pt[idx] = ti; pp[idx] = pos; cur[k] = idx + 1
     return ind, pt, pp
 
@@ -185,7 +188,7 @@ def _ungapped_diag_dual_numba(q_aa, q_3d, q_al, q_bi, q_len, q_pos, q_step, t_aa
             se = b62[ta, qa]; al = q_al[qi]
             if al > 0.0:
                 bv = np.float32(0.5) * (q_bi[qi] + np.float32(t_bi[tj]) * np.float32(0.02)) if has_tb else q_bi[qi]
-                sj = (np.float32(1.0) - al) * se + al * (m3di[int(q_3d[qi]), int(t_3d[tj])] - bv)
+                sj = (np.float32(1.0) - al) * se + al * (m3di[int(q_3d[qi]) & 0x1F, int(t_3d[tj]) & 0x1F] - bv)
             else:
                 sj = se
         sce += se; scj += sj
@@ -204,7 +207,7 @@ def _ungapped_diag_dual_numba(q_aa, q_3d, q_al, q_bi, q_len, q_pos, q_step, t_aa
             se = b62[ta, qa]; al = q_al[qi]
             if al > 0.0:
                 bv = np.float32(0.5) * (q_bi[qi] + np.float32(t_bi[tj]) * np.float32(0.02)) if has_tb else q_bi[qi]
-                sj = (np.float32(1.0) - al) * se + al * (m3di[int(q_3d[qi]), int(t_3d[tj])] - bv)
+                sj = (np.float32(1.0) - al) * se + al * (m3di[int(q_3d[qi]) & 0x1F, int(t_3d[tj]) & 0x1F] - bv)
             else:
                 sj = se
         sce += se; scj += sj
@@ -225,7 +228,7 @@ def _scan_list_pass0_numba(
 ):
     for p_idx in range(ls, le):
         tid = int(pt_arr[p_idx]); tpos = int(pp_arr[p_idx])
-        diag = q_aa_pos - tpos
+        diag = (pos - tpos) if q_step == 1 else (pos - 3 * tpos)
         ts = int(t_offsets[tid]); te = int(t_offsets[tid + 1])
         u = _ungapped_diag_dual_numba(
             q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_step,
@@ -253,10 +256,14 @@ def _scan_list_pass1_numba(
         if seen[tid] == 0 or b1_sc[tid] < np.float32(2.8):
             continue
         tpos = int(pp_arr[p_idx])
-        diag = q_aa_pos - tpos
+        diag = (pos - tpos) if q_step == 1 else (pos - 3 * tpos)
         dd = abs(diag - int(b1_dg[tid]))
-        if dd <= 3 or dd > 60:
-            continue
+        if q_step == 1:
+            if dd <= 3 or dd > 60:
+                continue
+        else:
+            if dd == 0 or ((dd % 3) == 0 and dd <= 9) or dd > 180:
+                continue
         ts = int(t_offsets[tid]); te = int(t_offsets[tid + 1])
         u = _ungapped_diag_dual_numba(
             q_aa_w, q_3d_w, q_al_w, q_bi_w, q_len, pos, q_step,
@@ -354,7 +361,7 @@ if _lib is not None:
                 ctypes.c_int32,
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                 ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-                ctypes.c_int32, ctypes.c_int32,
+                ctypes.c_int32, ctypes.c_int64, ctypes.c_int32,
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ]
             _lib.build_block_seed_csr_cpp.restype = ctypes.c_int64
@@ -411,7 +418,7 @@ def build_block_seed_csr(
             ind = np.empty(n_keys + 1, dtype=np.int64)
             tot = int(_FAST_PREF_LIB.build_block_seed_csr_cpp(
                 int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
-                int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), 0,
+                int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), int(max_df), 0,
                 ind.ctypes.data, 0, 0,
             ))
             pt = np.empty(tot, dtype=np.uint32)
@@ -419,13 +426,13 @@ def build_block_seed_csr(
             if tot > 0:
                 _FAST_PREF_LIB.build_block_seed_csr_cpp(
                     int(n_targets), to_c.ctypes.data, ta_c.ctypes.data, t3_c.ctypes.data, m11_c.ctypes.data,
-                    int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), 1,
+                    int(tbl_i), int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(stride), int(max_df), 1,
                     ind.ctypes.data, pt.ctypes.data, pp.ctypes.data,
                 )
         else:
             ind, pt, pp = _build_single_table_numba(
                 to_c, ta_c, t3_c, m11_c, int(tbl_i), int(w_m11), int(n_m11_keys),
-                int(w_3di), int(n_3di_keys), int(stride), _M11_OFFS, _T3D_OFFS,
+                int(w_3di), int(n_3di_keys), int(stride), _M11_OFFS, _T3D_OFFS, int(max_df),
             )
         out[f"{nm}_ind"] = ind
         out[f"{nm}_t"] = pt

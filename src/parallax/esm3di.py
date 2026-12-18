@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoConfig, AutoModel, EsmConfig
+from .tables import EXP_MAT3DI_NATS, PROF_3DI_SCALE
 
 LN20 = math.log(20.0)
 
@@ -100,7 +101,7 @@ class FastESM3DiRunner:
         self.hidden_size = self.model.hidden_size
 
     @torch.no_grad()
-    def _run_window_batches(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None):
+    def _run_window_batches(self, batches, need_pssm: bool, need_pooled: bool, max_win: int, win_overlap: int, sub_spans=None, exp_m3di_t=None):
         """Run a list of length-bucketed batches; pools hidden states ON-DEVICE to avoid copying L*d tensors."""
         results = []
         dev_type = "cuda" if self._is_cuda else "cpu"
@@ -136,6 +137,14 @@ class FastESM3DiRunner:
             t1_np = top2_idx[:, :, 0].cpu().numpy().astype(np.uint8)
             t2_np = top2_idx[:, :, 1].cpu().numpy().astype(np.uint8)
             cf_np = cf.cpu().numpy().astype(np.float32)
+            prof_np = (
+                torch.round(torch.log((p3 @ exp_m3di_t).clamp_min(1e-6)) * PROF_3DI_SCALE)
+                .clamp(-127.0, 127.0)
+                .to(torch.int8)
+                .cpu()
+                .numpy()
+                if exp_m3di_t is not None else None
+            )
             ps_np = ps_b.float().cpu().numpy().astype(np.float32) if need_pssm else None
             if need_pooled:
                 pm_d = pool_mask.to(self.device, non_blocking=True)
@@ -174,6 +183,7 @@ class FastESM3DiRunner:
                     p_sum_np[bi] if need_pooled else None,
                     float(p_cnt_np[bi]) if need_pooled else 0.0,
                     sub_out if bi == 0 else None,
+                    prof_np[bi, :L] if prof_np is not None else None,
                 ))
         return results
 
@@ -187,12 +197,19 @@ class FastESM3DiRunner:
         win_overlap: int = 48,
         sub_spans: list[list[tuple[int, int, int]]] | None = None,
         n_sub_out: int = 0,
+        need_3di_prof: bool = False,
     ):
         N = len(aa_arrays)
         s3di_top1 = [np.zeros(len(a), dtype=np.uint8) for a in aa_arrays]
         s3di_top2 = [np.zeros(len(a), dtype=np.uint8) for a in aa_arrays]
         conf = [np.zeros(len(a), dtype=np.float32) for a in aa_arrays]
         pssm_list = [np.zeros((len(a), 20), dtype=np.float32) for a in aa_arrays] if need_pssm else None
+        want_prof = bool(need_3di_prof)
+        prof_list = [np.zeros((len(a), 20), dtype=np.int8) for a in aa_arrays] if want_prof else None
+        exp_m3di_t = (
+            torch.from_numpy(EXP_MAT3DI_NATS).to(self.device)
+            if want_prof else None
+        )
         pooled_sum = np.zeros((N, self.hidden_size), dtype=np.float32) if need_pooled else None
         pooled_cnt = np.zeros(N, dtype=np.float32) if need_pooled else None
 
@@ -211,8 +228,12 @@ class FastESM3DiRunner:
         if not windows:
             p_empty = np.zeros((N, self.hidden_size), dtype=np.float32) if need_pooled else None
             if sub_spans is not None and n_sub_out > 0:
-                return s3di_top1, s3di_top2, conf, pssm_list, (p_empty, np.zeros((n_sub_out, self.hidden_size), dtype=np.float32), np.zeros(n_sub_out, dtype=bool))
-            return s3di_top1, s3di_top2, conf, pssm_list, p_empty
+                ret_p = (p_empty, np.zeros((n_sub_out, self.hidden_size), dtype=np.float32), np.zeros(n_sub_out, dtype=bool))
+            else:
+                ret_p = p_empty
+            if want_prof:
+                return s3di_top1, s3di_top2, conf, pssm_list, ret_p, prof_list
+            return s3di_top1, s3di_top2, conf, pssm_list, ret_p
 
         windows.sort(key=lambda x: len(x[3]))
         max_tok = 48000 if self._is_cuda else 4096
@@ -237,13 +258,13 @@ class FastESM3DiRunner:
                 with ThreadPoolExecutor(max_workers=n_workers) as ex:
                     all_res = [
                         item
-                        for sub_r in ex.map(lambda sh: self._run_window_batches(sh, need_pssm, need_pooled, max_win, win_overlap, sub_spans), shards)
+                        for sub_r in ex.map(lambda sh: self._run_window_batches(sh, need_pssm, need_pooled, max_win, win_overlap, sub_spans, exp_m3di_t), shards)
                         for item in sub_r
                     ]
             finally:
                 torch.set_num_threads(prev_threads)
         else:
-            all_res = self._run_window_batches(batches, need_pssm, need_pooled, max_win, win_overlap, sub_spans)
+            all_res = self._run_window_batches(batches, need_pssm, need_pooled, max_win, win_overlap, sub_spans, exp_m3di_t)
 
         # Sort by (seq_i, st) before accumulating pooled_sum so multi-window float accumulation is 100% deterministic!
         if (need_pooled or sub_spans is not None) and len(all_res) > 1:
@@ -251,11 +272,12 @@ class FastESM3DiRunner:
 
         sub_sum = np.zeros((n_sub_out, self.hidden_size), dtype=np.float32) if (sub_spans is not None and n_sub_out > 0) else None
         sub_cnt = np.zeros(n_sub_out, dtype=np.float32) if (sub_spans is not None and n_sub_out > 0) else None
-        for seq_i, st, en, L_full, t1, t2, cf, ps, p_sum, p_cnt, s_out in all_res:
+        for seq_i, st, en, L_full, t1, t2, cf, ps, p_sum, p_cnt, s_out, prf in all_res:
             L = en - st
             if L_full <= max_win:
                 s3di_top1[seq_i][:] = t1; s3di_top2[seq_i][:] = t2; conf[seq_i][:] = cf
                 if need_pssm: pssm_list[seq_i][:] = ps
+                if want_prof and prf is not None: prof_list[seq_i][:] = prf
             else:
                 l_cut = 0 if st == 0 else (win_overlap // 2)
                 r_cut = L if en == L_full else (L - win_overlap // 2)
@@ -263,6 +285,7 @@ class FastESM3DiRunner:
                 s3di_top2[seq_i][st + l_cut : st + r_cut] = t2[l_cut:r_cut]
                 conf[seq_i][st + l_cut : st + r_cut] = cf[l_cut:r_cut]
                 if need_pssm: pssm_list[seq_i][st + l_cut : st + r_cut] = ps[l_cut:r_cut]
+                if want_prof and prf is not None: prof_list[seq_i][st + l_cut : st + r_cut] = prf[l_cut:r_cut]
             if need_pooled and p_sum is not None:
                 pooled_sum[seq_i] += p_sum; pooled_cnt[seq_i] += p_cnt
             if s_out is not None and sub_sum is not None:
@@ -276,5 +299,9 @@ class FastESM3DiRunner:
         if sub_spans is not None and n_sub_out > 0:
             sub_pooled = sub_sum / np.maximum(sub_cnt[:, None], 1.0)
             sub_pooled /= np.maximum(np.linalg.norm(sub_pooled, axis=-1, keepdims=True), 1e-6)
-            return s3di_top1, s3di_top2, conf, pssm_list, (pooled_out, sub_pooled, sub_cnt > 0.0)
-        return s3di_top1, s3di_top2, conf, pssm_list, pooled_out
+            ret_p = (pooled_out, sub_pooled, sub_cnt > 0.0)
+        else:
+            ret_p = pooled_out
+        if want_prof:
+            return s3di_top1, s3di_top2, conf, pssm_list, ret_p, prof_list
+        return s3di_top1, s3di_top2, conf, pssm_list, ret_p

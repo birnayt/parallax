@@ -65,14 +65,14 @@ def compute_target_3di_bias_u8(
         for idx in range(L):
             pos = ts + idx
             if t_aa_flat[pos] >= 20: continue
-            s_i = int(t_3di_flat[pos])
+            s_i = int(t_3di_flat[pos]) & 0x1F
             lo = max(0, idx - half_win); hi = min(L, idx + half_win + 1)
             acc = 0.0; cnt = 0
             for k in range(lo, hi):
                 if k == idx: continue
                 pk = ts + k
                 if t_aa_flat[pk] < 20:
-                    acc += m3di[s_i, int(t_3di_flat[pk])]; cnt += 1
+                    acc += m3di[s_i, int(t_3di_flat[pk]) & 0x1F]; cnt += 1
             if cnt >= 4:
                 excess = acc / float(cnt) - global_bg
                 if excess > 0.0:
@@ -81,10 +81,13 @@ def compute_target_3di_bias_u8(
     return out
 
 
+_EMPTY_PROF = np.empty((0, 20), dtype=np.int8)
+
+
 @njit(fastmath=False, cache=True)
 def fsw3_score_pair_numba(
     q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, t_rvq, t_bias_u8, rvq_cb, b62, m3di,
-    go, ge, fs, stop_pen, reverse_target, q_stride=3,
+    go, ge, fs, stop_pen, reverse_target, q_stride=3, q_3di_prof=_EMPTY_PROF,
 ) -> float:
     Lq = q_aa.shape[0]; Lt = t_aa.shape[0]
     qs_step = 1 if q_stride == 1 else 3
@@ -107,8 +110,9 @@ def fsw3_score_pair_numba(
     for i in range(Lq):
         cur = i & 7; im2 = (i - 2) & 7; im3 = (i - qs_step) & 7; im4 = (i - 4) & 7
         has_m2 = (qs_step == 3 and i >= 2); has_m3 = (i >= qs_step); has_m4 = (qs_step == 3 and i >= 4)
-        aa = int(q_aa[i]); q3 = int(q_3di[i])
+        aa = int(q_aa[i]); q3 = int(q_3di[i]) & 0x1F
         al = q_alpha[i]; one_m_al = 1.0 - al; qbi = q_bias[i]
+        has_prof = q_3di_prof.shape[0] == Lq
         E = -1e9; H[cur, 0] = 0.0; I_buf[cur, 0] = -1e9
         for j in range(1, Lt + 1):
             jm1 = j - 1
@@ -123,8 +127,10 @@ def fsw3_score_pair_numba(
                     + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
                 )
                 if al > 0.0:
+                    t3_s = int(t3d[jm1]) & 0x1F
+                    s3_v = (float(q_3di_prof[i, t3_s]) * 0.0625) if has_prof else float(m3di[q3, t3_s])
                     bi = (0.5 * (qbi + tbi[jm1])) if has_tb else qbi
-                    s_ij = one_m_al * s_evo + al * (m3di[q3, int(t3d[jm1])] - bi)
+                    s_ij = one_m_al * s_evo + al * (s3_v - bi)
                 else:
                     s_ij = s_evo
 
@@ -154,28 +160,31 @@ def fsw3_score_batch_numba(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
-    go, ge, fs, stop_pen, reverse_target, q_stride=3,
+    go, ge, fs, stop_pen, reverse_target, q_stride=3, q_3di_prof_flat=_EMPTY_PROF,
 ) -> np.ndarray:
     P = pair_q_idx.shape[0]
     scores = np.empty(P, dtype=np.float32)
     has_tb = t_bias_flat.shape[0] == t_aa_flat.shape[0]
+    has_prof = q_3di_prof_flat.shape[0] == q_aa_flat.shape[0]
     empty_tb = np.empty(0, dtype=np.uint8)
+    empty_pr = np.empty((0, 20), dtype=np.int8)
     for k in prange(P):
         qi = pair_q_idx[k]; ti = pair_t_idx[k]
         qs = q_offsets[qi] + pair_q_off[k]; qe = qs + pair_q_len[k]
         ts = t_offsets[ti]; te = t_offsets[ti + 1]
         tb_s = t_bias_flat[ts:te] if has_tb else empty_tb
+        pr_s = q_3di_prof_flat[qs:qe] if has_prof else empty_pr
         scores[k] = fsw3_score_pair_numba(
             q_aa_flat[qs:qe], q_3di_flat[qs:qe], q_alpha_flat[qs:qe], q_bias_flat[qs:qe],
             t_aa_flat[ts:te], t_3di_flat[ts:te], t_rvq_flat[ts:te], tb_s,
-            rvq_cb, b62, m3di, go, ge, fs, stop_pen, reverse_target, q_stride,
+            rvq_cb, b62, m3di, go, ge, fs, stop_pen, reverse_target, q_stride, pr_s,
         )
     return scores
 
 
 @njit(fastmath=False, cache=True)
 def fsw3_traceback_pair_numba(
-    q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, t_rvq, t_bias_u8, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3,
+    q_aa, q_3di, q_alpha, q_bias, t_aa, t_3di, t_rvq, t_bias_u8, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3, q_3di_prof=_EMPTY_PROF,
 ):
     Lq = q_aa.shape[0]; Lt = t_aa.shape[0]
     qs_step = 1 if q_stride == 1 else 3
@@ -189,8 +198,9 @@ def fsw3_traceback_pair_numba(
     r2 = ((t_rvq >> 8) & 0xF).astype(np.uint8); r3 = ((t_rvq >> 12) & 0xF).astype(np.uint8)
     best = 0.0; bi = 0; bj = 0
     for i in range(Lq):
-        aa = int(q_aa[i]); q3 = int(q_3di[i])
+        aa = int(q_aa[i]); q3 = int(q_3di[i]) & 0x1F
         al = q_alpha[i]; one_m_al = 1.0 - al; qbi = q_bias[i]
+        has_prof = q_3di_prof.shape[0] == Lq
         for j in range(1, Lt + 1):
             jm1 = j - 1
             ta = int(t_aa[jm1])
@@ -204,8 +214,10 @@ def fsw3_traceback_pair_numba(
                     + rvq_cb[2, r2[jm1], aa] + rvq_cb[3, r3[jm1], aa]
                 )
                 if al > 0.0:
+                    t3_s = int(t_3di[jm1]) & 0x1F
+                    s3_v = (float(q_3di_prof[i, t3_s]) * 0.0625) if has_prof else float(m3di[q3, t3_s])
                     bi_v = (0.5 * (qbi + float(t_bias_u8[jm1]) * 0.02)) if has_tb else qbi
-                    s_ij = one_m_al * s_evo + al * (m3di[q3, int(t_3di[jm1])] - bi_v)
+                    s_ij = one_m_al * s_evo + al * (s3_v - bi_v)
                 else:
                     s_ij = s_evo
             prev_m = 0.0; m_src = 1
@@ -269,21 +281,24 @@ def fsw3_traceback_pair_numba(
 def fsw3_traceback_batch_numba(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
-    t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3,
+    t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride=3, q_3di_prof_flat=_EMPTY_PROF,
 ):
     P = pair_q_idx.shape[0]
     out = np.zeros((P, 9), dtype=np.int32)
     has_tb = t_bias_flat.shape[0] == t_aa_flat.shape[0]
+    has_prof = q_3di_prof_flat.shape[0] == q_aa_flat.shape[0]
     empty_tb = np.empty(0, dtype=np.uint8)
+    empty_pr = np.empty((0, 20), dtype=np.int8)
     for k in prange(P):
         qi = pair_q_idx[k]; ti = pair_t_idx[k]
         qs = q_offsets[qi] + pair_q_off[k]; qe = qs + pair_q_len[k]
         ts = t_offsets[ti]; te = t_offsets[ti + 1]
         tb_s = t_bias_flat[ts:te] if has_tb else empty_tb
+        pr_s = q_3di_prof_flat[qs:qe] if has_prof else empty_pr
         _, a_qs, a_qe, a_ts, a_te, alen, n_id, n_mm, n_go, n_fs = fsw3_traceback_pair_numba(
             q_aa_flat[qs:qe], q_3di_flat[qs:qe], q_alpha_flat[qs:qe], q_bias_flat[qs:qe],
             t_aa_flat[ts:te], t_3di_flat[ts:te], t_rvq_flat[ts:te], tb_s,
-            rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride,
+            rvq_cb, b62, m3di, go, ge, fs, stop_pen, q_stride, pr_s,
         )
         out[k, 0] = a_qs; out[k, 1] = a_qe; out[k, 2] = a_ts; out[k, 3] = a_te
         out[k, 4] = alen; out[k, 5] = n_id; out[k, 6] = n_mm; out[k, 7] = n_go; out[k, 8] = n_fs
@@ -306,7 +321,7 @@ if _cand is not None:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         _DUAL_LIB.fsw3_dual_fp32_scalar_cpp.argtypes = [
             ctypes.c_int32,
@@ -315,7 +330,7 @@ if _cand is not None:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         _DUAL_LIB.fsw3_v2_traceback_batch_cpp.argtypes = [
             ctypes.c_int32,
@@ -324,7 +339,7 @@ if _cand is not None:
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
         ]
         _HAS_CPP_TB = True
         _HAS_CPP_FP32 = True
@@ -349,7 +364,7 @@ if _CUDA_SO.exists() and torch.cuda.is_available():
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
             ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
             ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
         ]
         _CUDA_LIB.parallax_cuda_fsw3_dual.restype = ctypes.c_int
         if hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
@@ -362,7 +377,7 @@ if _CUDA_SO.exists() and torch.cuda.is_available():
                 ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
                 ctypes.c_void_p,
                 ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
-                ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p,
             ]
             _CUDA_LIB.parallax_cuda_fsw3_traceback.restype = ctypes.c_int
     except (OSError, AttributeError):
@@ -374,6 +389,7 @@ def _rescore_fp32_subset(
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
     go, ge, fs, stop_pen, reverse_target, compute_jnt, q_stride,
+    q_3di_prof_flat=None,
 ):
     pq_s = np.ascontiguousarray(pair_q_idx[sat_idx], dtype=np.int32)
     pt_s = np.ascontiguousarray(pair_t_idx[sat_idx], dtype=np.int32)
@@ -387,6 +403,8 @@ def _rescore_fp32_subset(
         out_e = np.empty(P_s, dtype=np.float32)
         out_j = np.empty(P_s, dtype=np.float32) if compute_jnt else np.empty(1, dtype=np.float32)
         tb_ptr = t_bias_flat.ctypes.data if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else 0
+        pr_c = np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8) if q_3di_prof_flat is not None else None
+        pr_ptr = pr_c.ctypes.data if pr_c is not None else 0
         _DUAL_LIB.fsw3_dual_fp32_scalar_cpp(
             int(P_s), pq_s.ctypes.data, pt_s.ctypes.data, po_s.ctypes.data, pl_s.ctypes.data,
             q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
@@ -396,21 +414,22 @@ def _rescore_fp32_subset(
             cb_c.ctypes.data, b62_c.ctypes.data, m3d_c.ctypes.data,
             float(go), float(ge), float(fs), float(stop_pen),
             1 if reverse_target else 0, 1 if compute_jnt else 0, int(q_stride),
-            out_e.ctypes.data, out_j.ctypes.data,
+            pr_ptr, out_e.ctypes.data, out_j.ctypes.data,
         )
         return out_e, (out_j if compute_jnt else np.zeros(P_s, dtype=np.float32))
     tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
+    pr_arr = q_3di_prof_flat if q_3di_prof_flat is not None else _EMPTY_PROF
     z = np.zeros_like(q_alpha_flat)
     se = fsw3_score_batch_numba(
         pq_s, pt_s, po_s, pl_s, q_offsets, q_aa_flat, q_3di_flat, z, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-        go, ge, fs, stop_pen, reverse_target, int(q_stride),
+        go, ge, fs, stop_pen, reverse_target, int(q_stride), _EMPTY_PROF,
     )
     sj = (
         fsw3_score_batch_numba(
             pq_s, pt_s, po_s, pl_s, q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
             t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-            go, ge, fs, stop_pen, reverse_target, int(q_stride),
+            go, ge, fs, stop_pen, reverse_target, int(q_stride), pr_arr,
         )
         if compute_jnt else np.zeros(P_s, dtype=np.float32)
     )
@@ -422,6 +441,7 @@ def fsw3_dual_score_batch_cpu(
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
     go, ge, fs, stop_pen, reverse_target, compute_jnt, q_stride: int = 3,
+    q_3di_prof_flat=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     P = len(pair_q_idx)
     if P == 0:
@@ -432,7 +452,7 @@ def fsw3_dual_score_batch_cpu(
             np.arange(P, dtype=np.int64), pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
             q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
             t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
-            go, ge, fs, stop_pen, reverse_target, compute_jnt, 1,
+            go, ge, fs, stop_pen, reverse_target, compute_jnt, 1, q_3di_prof_flat,
         )
 
     if _DUAL_LIB is not None:
@@ -446,6 +466,8 @@ def fsw3_dual_score_batch_cpu(
         out_e = np.empty(P, dtype=np.float32)
         out_j = np.empty(P, dtype=np.float32) if compute_jnt else np.empty(1, dtype=np.float32)
         tb_ptr = t_bias_flat.ctypes.data if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else 0
+        pr_c = np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8) if q_3di_prof_flat is not None else None
+        pr_ptr = pr_c.ctypes.data if pr_c is not None else 0
         _DUAL_LIB.fsw3_dual_int16_avx512(
             int(P), pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
             q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
@@ -454,7 +476,8 @@ def fsw3_dual_score_batch_cpu(
             t_rvq_flat.ctypes.data, tb_ptr,
             rvq_T.ctypes.data, b62_T.ctypes.data, m3d_c.ctypes.data,
             float(go), float(ge), float(fs), float(stop_pen),
-            1 if reverse_target else 0, 1 if compute_jnt else 0, out_e.ctypes.data, out_j.ctypes.data,
+            1 if reverse_target else 0, 1 if compute_jnt else 0, pr_ptr,
+            out_e.ctypes.data, out_j.ctypes.data,
         )
         out_j_fin = out_j if compute_jnt else np.zeros(P, dtype=np.float32)
         sat = np.nonzero((out_e >= 900.0) | (out_j_fin >= 900.0))[0]
@@ -463,7 +486,7 @@ def fsw3_dual_score_batch_cpu(
                 sat, pq, pt, po, pl,
                 q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
                 t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
-                go, ge, fs, stop_pen, reverse_target, compute_jnt, 3,
+                go, ge, fs, stop_pen, reverse_target, compute_jnt, 3, pr_c,
             )
             out_e[sat] = se_s
             if compute_jnt:
@@ -471,19 +494,20 @@ def fsw3_dual_score_batch_cpu(
         return out_e, out_j_fin
 
     tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
+    pr_arr = q_3di_prof_flat if q_3di_prof_flat is not None else _EMPTY_PROF
     z = np.zeros_like(q_alpha_flat)
     se = fsw3_score_batch_numba(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
         q_offsets, q_aa_flat, q_3di_flat, z, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-        go, ge, fs, stop_pen, reverse_target, 3,
+        go, ge, fs, stop_pen, reverse_target, 3, _EMPTY_PROF,
     )
     sj = (
         fsw3_score_batch_numba(
             pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
             q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
             t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-            go, ge, fs, stop_pen, reverse_target, 3,
+            go, ge, fs, stop_pen, reverse_target, 3, pr_arr,
         )
         if compute_jnt else np.zeros(P, dtype=np.float32)
     )
@@ -539,6 +563,8 @@ def fsw3_dual_score_batch_cuda(
     out_e_g = torch.empty(P, dtype=torch.float32, device=dev)
     out_j_g = torch.empty(P, dtype=torch.float32, device=dev) if compute_jnt else torch.empty(1, dtype=torch.float32, device=dev)
     tb_ptr = t_gpu["t_bias"].data_ptr() if (t_gpu["t_bias"] is not None and t_gpu["t_bias"].numel() > 0) else 0
+    qp_t = q_gpu.get("q_3di_prof")
+    qp_ptr = qp_t.data_ptr() if (qp_t is not None and qp_t.numel() > 0) else 0
 
     rc = _CUDA_LIB.parallax_cuda_fsw3_dual(
         int(P), pq_s.data_ptr(), pt_s.data_ptr(), po_s.data_ptr(), pl_s.data_ptr(),
@@ -549,7 +575,7 @@ def fsw3_dual_score_batch_cuda(
         bnd_buf.data_ptr(), int(max_lq), int(n_blocks),
         float(go), float(ge), float(fs), float(stop_pen),
         1 if reverse_target else 0, 1 if compute_jnt else 0, int(q_stride),
-        out_e_g.data_ptr(), out_j_g.data_ptr(),
+        qp_ptr, out_e_g.data_ptr(), out_j_g.data_ptr(),
     )
     if rc != 0:
         raise RuntimeError(f"CUDA fsw3_dual kernel launch failed with error {rc}")
@@ -573,6 +599,7 @@ def fsw3_dual_score_batch_cuda(
                 cpu_arrays["t_offsets"], cpu_arrays["t_aa"], cpu_arrays["t_3di"],
                 cpu_arrays["t_rvq"], cpu_arrays["t_bias"], rvq_cb, b62, m3di,
                 go, ge, fs, stop_pen, reverse_target, compute_jnt, q_stride,
+                cpu_arrays.get("q_3di_prof"),
             )
             out_e[sat] = se_s
             if compute_jnt:
@@ -584,7 +611,7 @@ def fsw3_traceback_batch_fast(
     pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
     q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
     t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, t_bias_flat, rvq_cb, b62, m3di,
-    go, ge, fs, stop_pen, q_stride: int = 3,
+    go, ge, fs, stop_pen, q_stride: int = 3, q_3di_prof_flat=None,
 ) -> np.ndarray:
     P = len(pair_q_idx)
     if P == 0:
@@ -599,6 +626,8 @@ def fsw3_traceback_batch_fast(
         pl = np.ascontiguousarray(pair_q_len, dtype=np.int32)
         out_tb = np.zeros((P, 9), dtype=np.int32)
         tb_ptr = t_bias_flat.ctypes.data if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else 0
+        pr_c = np.ascontiguousarray(q_3di_prof_flat, dtype=np.int8) if q_3di_prof_flat is not None else None
+        pr_ptr = pr_c.ctypes.data if pr_c is not None else 0
         _DUAL_LIB.fsw3_v2_traceback_batch_cpp(
             int(P), pq.ctypes.data, pt.ctypes.data, po.ctypes.data, pl.ctypes.data,
             q_offsets.ctypes.data, q_aa_flat.ctypes.data, q_3di_flat.ctypes.data,
@@ -606,15 +635,17 @@ def fsw3_traceback_batch_fast(
             t_offsets.ctypes.data, t_aa_flat.ctypes.data, t_3di_flat.ctypes.data,
             t_rvq_flat.ctypes.data, tb_ptr,
             rvq_T.ctypes.data, b62_T.ctypes.data, m3d_c.ctypes.data,
-            float(go), float(ge), float(fs), float(stop_pen), int(q_stride), out_tb.ctypes.data,
+            float(go), float(ge), float(fs), float(stop_pen), int(q_stride),
+            pr_ptr, out_tb.ctypes.data,
         )
         return out_tb
     tb_arr = t_bias_flat if (t_bias_flat is not None and len(t_bias_flat) == len(t_3di_flat)) else np.empty(0, dtype=np.uint8)
+    pr_arr = q_3di_prof_flat if q_3di_prof_flat is not None else _EMPTY_PROF
     return fsw3_traceback_batch_numba(
         pair_q_idx, pair_t_idx, pair_q_off, pair_q_len,
         q_offsets, q_aa_flat, q_3di_flat, q_alpha_flat, q_bias_flat,
         t_offsets, t_aa_flat, t_3di_flat, t_rvq_flat, tb_arr, rvq_cb, b62, m3di,
-        go, ge, fs, stop_pen, int(q_stride),
+        go, ge, fs, stop_pen, int(q_stride), pr_arr,
     )
 
 
@@ -640,6 +671,8 @@ def fsw3_traceback_batch_cuda(
     MAX_CHUNK_BYTES = 384 * 1024 * 1024
     out_tb = np.zeros((P, 9), dtype=np.int32)
     tb_ptr = t_gpu["t_bias"].data_ptr() if (t_gpu["t_bias"] is not None and t_gpu["t_bias"].numel() > 0) else 0
+    qp_t = q_gpu.get("q_3di_prof")
+    qp_ptr = qp_t.data_ptr() if (qp_t is not None and qp_t.numel() > 0) else 0
 
     s = 0
     while s < P:
@@ -683,7 +716,7 @@ def fsw3_traceback_batch_cuda(
             t_gpu["t_rvq"].data_ptr(), tb_ptr,
             bnd_buf.data_ptr(), int(max_lq), int(n_blocks), bt_buf.data_ptr(),
             float(go), float(ge), float(fs), float(stop_pen),
-            1 if use_jnt else 0, int(q_stride), out_g.data_ptr(),
+            1 if use_jnt else 0, int(q_stride), qp_ptr, out_g.data_ptr(),
         )
         if rc != 0:
             raise RuntimeError(f"CUDA traceback kernel launch failed with error {rc}")
