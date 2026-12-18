@@ -11,7 +11,7 @@
 PARALLAX combines block-sharded memory-mapped indexing (5 B/res hot DP store, zero persistent CSR tables), transient parallel C++ per-block seeding, Bayesian posterior-marginalized structural alphabet (`3Di`) alignment,
 native frameshift and stop-codon dynamic programming with batched cross-window chaining, 18 NCBI genetic codes, dedicated `blastx` and stride-1 `blastp` two-distribution E-value calibration, and continuous ungated compositional adjustment.
 
-https://github.com/user-attachments/assets/7190f98a-79b9-4858-a4a3-3414acacf766
+https://github.com/user-attachments/assets/7d64a236-d0f8-4a0d-b248-22f9737d34d3
 
 *PARALLAX v0.1.0 — Two atoms of iron (4:17 explainer; [full 1080p60 master MP4](https://github.com/openevidence/parallax/releases/download/v0.5.0/PARALLAX_explainer_1080p60.mp4)).*
 
