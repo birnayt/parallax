@@ -35,6 +35,7 @@ from typing import Iterator
 import numpy as np
 import torch
 
+from ._defaults import DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT
 from .tables import (
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
     CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, CALIBRATED_STOP_PEN,
@@ -76,8 +77,6 @@ WINDOW_STEP_NT = 525
 SPARSE_TOP_K = 128
 DENSE_TOP_K = 48
 MIN_UNGAPPED_SCORE = 4.2
-DEFAULT_BLOCK_AA_LIMIT = 250_000_000  # ~250M AA per mmap block (~1.25 GB hot DP store + ~45 MB PQ-60)
-DEFAULT_CHUNK_NT = 10_000_000         # ~10 Mbp per streaming query chunk (~66k 150-bp reads, <3 GB peak RAM)
 
 # Standard + extended BLAST tabular column names
 DEFAULT_OUTFMT_COLS = (

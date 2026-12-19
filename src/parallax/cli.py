@@ -8,14 +8,19 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-import torch
 
 from . import __version__
-from .engine import (
-    ParallaxIndex, ParallaxModels, index, search,
-    DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT,
-)
-from .modes import blastp, tblastn, tblastx
+from ._defaults import DEFAULT_BLOCK_AA_LIMIT, DEFAULT_CHUNK_NT
+
+
+def _positive_int(val: str) -> int:
+    try:
+        n = int(val)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive int value: {val!r}") from exc
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"--threads must be >= 1, got {n}")
+    return n
 
 
 def _apply_threads(threads: int | None):
@@ -25,7 +30,9 @@ def _apply_threads(threads: int | None):
     os.environ["OMP_NUM_THREADS"] = t
     os.environ["OPENBLAS_NUM_THREADS"] = t
     os.environ["MKL_NUM_THREADS"] = t
+    os.environ["NUMBA_NUM_THREADS"] = t
     try:
+        import torch
         torch.set_num_threads(int(threads))
     except Exception:
         pass
@@ -110,6 +117,7 @@ def build_native(cxx: str = "auto", nvcc: str = "nvcc", cuda_arch: str = "auto")
     if nvcc_bin:
         arch = cuda_arch
         if arch == "auto":
+            import torch
             if torch.cuda.is_available():
                 maj, mn = torch.cuda.get_device_capability(0)
                 arch = f"sm_{maj}{mn}"
@@ -142,7 +150,7 @@ def main(argv: list[str] | None = None):
     p_db.add_argument("-d", "--db", required=True, help="Output .pxdb index directory")
     p_db.add_argument("--model-dir", default=None)
     p_db.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:0, ...")
-    p_db.add_argument("--threads", type=int, default=None, help="CPU thread limit")
+    p_db.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
     p_db.add_argument("--block-aa", type=int, default=DEFAULT_BLOCK_AA_LIMIT, help="Residues per mmap DB block")
     p_db.add_argument("--resume", action="store_true", help="Skip verified completed blocks in an existing index directory")
     p_db.add_argument("-q", "--quiet", action="store_true")
@@ -158,7 +166,7 @@ def main(argv: list[str] | None = None):
     p_bx.add_argument("--genetic-code", type=int, default=1, help="NCBI genetic code table (default 1; e.g. 2, 4, 5, 6, 11)")
     p_bx.add_argument("--outfmt", default=None, help="Space-separated columns (default standard 12-col outfmt 6; optional qlen slen qcovhsp frames)")
     p_bx.add_argument("--chunk-nt", type=int, default=DEFAULT_CHUNK_NT, help="Streaming query chunk size in nt")
-    p_bx.add_argument("--threads", type=int, default=None, help="CPU thread limit")
+    p_bx.add_argument("--threads", type=_positive_int, default=None, help="CPU thread limit")
     p_bx.add_argument("--model-dir", default=None)
     p_bx.add_argument("--device", default="auto")
     p_bx.add_argument("--quiet", action="store_true")
@@ -172,7 +180,7 @@ def main(argv: list[str] | None = None):
     p_bp.add_argument("-k", "--max-target-seqs", type=int, default=500)
     p_bp.add_argument("--outfmt", default=None)
     p_bp.add_argument("--chunk-aa", type=int, default=DEFAULT_CHUNK_NT // 3)
-    p_bp.add_argument("--threads", type=int, default=None)
+    p_bp.add_argument("--threads", type=_positive_int, default=None)
     p_bp.add_argument("--model-dir", default=None)
     p_bp.add_argument("--device", default="auto")
     p_bp.add_argument("--quiet", action="store_true")
@@ -187,7 +195,7 @@ def main(argv: list[str] | None = None):
     p_tn.add_argument("--genetic-code", type=int, default=1)
     p_tn.add_argument("--query-db", default=None, help="Optional persistent .pxdb of query proteins")
     p_tn.add_argument("--outfmt", default=None)
-    p_tn.add_argument("--threads", type=int, default=None)
+    p_tn.add_argument("--threads", type=_positive_int, default=None)
     p_tn.add_argument("--model-dir", default=None)
     p_tn.add_argument("--device", default="auto")
     p_tn.add_argument("--quiet", action="store_true")
@@ -202,7 +210,7 @@ def main(argv: list[str] | None = None):
     p_tx.add_argument("--genetic-code", type=int, default=1)
     p_tx.add_argument("--subject-db", default=None, help="Optional persistent .pxdb cache for 6-frame subject")
     p_tx.add_argument("--outfmt", default=None)
-    p_tx.add_argument("--threads", type=int, default=None)
+    p_tx.add_argument("--threads", type=_positive_int, default=None)
     p_tx.add_argument("--model-dir", default=None)
     p_tx.add_argument("--device", default="auto")
     p_tx.add_argument("--quiet", action="store_true")
@@ -220,29 +228,34 @@ def main(argv: list[str] | None = None):
     if args.cmd == "build-native":
         build_native(args.cxx, args.nvcc, args.cuda_arch)
     elif args.cmd == "makedb":
+        from .engine import index
         index(
             args.target_fasta, args.db, model_dir=args.model_dir, device=args.device,
             block_aa_limit=args.block_aa, resume=args.resume, quiet=args.quiet,
         )
     elif args.cmd == "blastx":
+        from .engine import search
         search(
             args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
             evalue=args.evalue, max_target_seqs=args.max_target_seqs, max_hsps=args.max_hsps,
             genetic_code=args.genetic_code, outfmt=args.outfmt, chunk_nt=args.chunk_nt, return_hits=False, quiet=args.quiet,
         )
     elif args.cmd == "blastp":
+        from .modes import blastp
         blastp(
             args.query, args.db, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
             evalue=args.evalue, max_target_seqs=args.max_target_seqs, outfmt=args.outfmt,
             chunk_aa=args.chunk_aa, return_hits=False, quiet=args.quiet,
         )
     elif args.cmd == "tblastn":
+        from .modes import tblastn
         tblastn(
             args.query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
             evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
             query_db=args.query_db, outfmt=args.outfmt, quiet=args.quiet,
         )
     elif args.cmd == "tblastx":
+        from .modes import tblastx
         tblastx(
             args.query, args.subject, out_tsv=args.out, model_dir=args.model_dir, device=args.device,
             evalue=args.evalue, max_target_seqs=args.max_target_seqs, genetic_code=args.genetic_code,
