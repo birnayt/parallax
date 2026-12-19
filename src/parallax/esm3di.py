@@ -248,6 +248,14 @@ class FastESM3DiRunner:
         if cur: batches.append(cur)
 
         n_cpus = os.cpu_count() or 1
+        omp_env = os.environ.get("OMP_NUM_THREADS")
+        if omp_env:
+            try:
+                omp_cap = int(omp_env)
+                if omp_cap > 0:
+                    n_cpus = min(n_cpus, omp_cap)
+            except ValueError:
+                pass
         if (not self._is_cuda) and len(batches) >= 4 and n_cpus >= 4:
             n_workers = min(len(batches), min(16, max(2, n_cpus // 2)))
             per_w_threads = max(1, n_cpus // n_workers)
