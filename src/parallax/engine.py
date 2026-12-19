@@ -1379,25 +1379,30 @@ def _search_chunk_against_block(
         u_pq = u_pq[keep_r]; u_pt = u_pt[keep_r]; u_po = u_po[keep_r]; u_pl = u_pl[keep_r]; u_canon = u_canon[keep_r]
         re_u, rj_u = _score_pairs(u_pq, u_pt, u_po, u_pl, True)
 
-        # Group by exact 3-tuple (qi, ti, canon_win_off) using structured uint8/int64 lexsort
+        # Group by exact 4-tuple (qi, ti, canon_win_off, win_len_nt) where win_len_nt is in
+        # 2-strand codon-step nucleotide positions (shared across all 3 frames on a window)
+        # so distinct-length windows sharing canon_win_off never pool onto the shorter mu_rev.
         u_qi = (u_pq >> 1).astype(np.int64)
         u_ti = u_pt.astype(np.int64)
         u_co = u_canon.astype(np.int64)
-        ord_k = np.lexsort((u_co, u_ti, u_qi))
-        k_qi = u_qi[ord_k]; k_ti = u_ti[ord_k]; k_co = u_co[ord_k]
+        u_ln = u_pl.astype(np.int64)
+        ord_k = np.lexsort((u_ln, u_co, u_ti, u_qi))
+        k_qi = u_qi[ord_k]; k_ti = u_ti[ord_k]; k_co = u_co[ord_k]; k_ln = u_ln[ord_k]
         re_s = re_u[ord_k]; rj_s = rj_u[ord_k]
         uniq_starts = np.empty(len(ord_k), dtype=bool); uniq_starts[0] = True
-        uniq_starts[1:] = (k_qi[1:] != k_qi[:-1]) | (k_ti[1:] != k_ti[:-1]) | (k_co[1:] != k_co[:-1])
+        uniq_starts[1:] = (k_qi[1:] != k_qi[:-1]) | (k_ti[1:] != k_ti[:-1]) | (k_co[1:] != k_co[:-1]) | (k_ln[1:] != k_ln[:-1])
         u_idx = np.nonzero(uniq_starts)[0]
         max_re = np.maximum.reduceat(re_s, u_idx)
         max_rj = np.maximum.reduceat(rj_s, u_idx) if use_joint_channel else np.zeros(len(u_idx), dtype=np.float32)
-        # Pack (qi, ti, co) into structured dtype for fast O(M log U) searchsorted lookup
-        key_dt = np.dtype([("q", np.int32), ("t", np.int32), ("c", np.int32)])
+        # Pack (qi, ti, co, ln) into structured dtype for fast O(M log U) searchsorted lookup
+        key_dt = np.dtype([("q", np.int32), ("t", np.int32), ("c", np.int32), ("l", np.int32)])
         uniq_keys = np.empty(len(u_idx), dtype=key_dt)
-        uniq_keys["q"] = k_qi[u_idx]; uniq_keys["t"] = k_ti[u_idx]; uniq_keys["c"] = k_co[u_idx]
+        uniq_keys["q"] = k_qi[u_idx]; uniq_keys["t"] = k_ti[u_idx]; uniq_keys["c"] = k_co[u_idx]; uniq_keys["l"] = k_ln[u_idx]
         s_keys = np.empty(len(nom_idx), dtype=key_dt)
-        s_keys["q"] = (s_pq >> 1); s_keys["t"] = s_pt; s_keys["c"] = s_canon
+        s_keys["q"] = (s_pq >> 1); s_keys["t"] = s_pt; s_keys["c"] = s_canon; s_keys["l"] = s_pl
         pos_s = np.searchsorted(uniq_keys, s_keys)
+        if len(pos_s) and (int(pos_s.max()) >= len(uniq_keys) or not np.array_equal(uniq_keys[pos_s], s_keys)):
+            raise RuntimeError("Layer-3 reverse-null key lookup mismatch")
         rev_evo_s = max_re[pos_s]
         rev_jnt_s = max_rj[pos_s] if use_joint_channel else np.zeros(len(nom_idx), dtype=np.float32)
     else:
