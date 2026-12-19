@@ -13,6 +13,7 @@
 from __future__ import annotations
 import json
 import math
+import os
 import sys
 import tempfile
 import time
@@ -40,7 +41,7 @@ from .evalue import (
 from .engine import (
     ParallaxIndex, ParallaxModels, ParallaxBlock, index, search,
     iter_sequence_chunks, read_sequences, _open_text_out,
-    parse_outfmt, format_hit_line,
+    parse_outfmt, format_hit_line, _block_fingerprint,
     SPARSE_TOP_K, DENSE_TOP_K, MIN_UNGAPPED_SCORE, DEFAULT_CHUNK_NT,
 )
 
@@ -641,23 +642,34 @@ def tblastx(
         tmp = Path(tmpd)
         sdb_p = Path(subject_db) if subject_db is not None else None
         sdb_meta_p = (sdb_p / "tblastx_meta.json") if sdb_p is not None else None
-        reuse_sdb = (
-            sdb_p is not None and (sdb_p / "manifest.json").exists()
-            and sdb_meta_p is not None and sdb_meta_p.exists()
-            and json.loads(sdb_meta_p.read_text()).get("genetic_code") == int(genetic_code)
-            and json.loads(sdb_meta_p.read_text()).get("n_frames") == len(s6f)
-        )
+        sdb_fp = _block_fingerprint(s6f, int(genetic_code), models.model_sha256) if sdb_p is not None else None
+        reuse_sdb = False
+        if sdb_p is not None and (sdb_p / "manifest.json").exists() and sdb_meta_p is not None and sdb_meta_p.exists():
+            try:
+                sdb_meta = json.loads(sdb_meta_p.read_text())
+            except (OSError, ValueError):
+                sdb_meta = None
+            reuse_sdb = isinstance(sdb_meta, dict) and sdb_meta.get("fingerprint") == sdb_fp
         if reuse_sdb:
             s_idx = ParallaxIndex(sdb_p)
         else:
+            if sdb_meta_p is not None:
+                sdb_meta_p.unlink(missing_ok=True)
             s_faa = tmp / "subject_6f.faa"
             with open(s_faa, "w") as fw:
                 for fid, seq in s6f:
                     fw.write(f">{fid}\n{seq}\n")
             s_idx_dir = sdb_p if sdb_p is not None else (tmp / "s_idx")
             s_idx = index(s_faa, s_idx_dir, models=models, quiet=True)
-            if sdb_p is not None:
-                (sdb_p / "tblastx_meta.json").write_text(json.dumps({"genetic_code": int(genetic_code), "n_frames": len(s6f)}))
+            if sdb_p is not None and sdb_meta_p is not None:
+                meta_tmp = sdb_p / "tblastx_meta.json.tmp"
+                meta_tmp.write_text(json.dumps({
+                    "genetic_code": int(genetic_code),
+                    "n_frames": len(s6f),
+                    "model_sha256": models.model_sha256,
+                    "fingerprint": sdb_fp,
+                }))
+                os.replace(meta_tmp, sdb_meta_p)
 
         q_faa = tmp / "query_6f.faa"
         q_frame_len = {fid: len(seq) for fid, seq in q6f}
