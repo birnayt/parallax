@@ -686,7 +686,7 @@ void fsw3_dual_fp32_scalar_cpp(
             int32_t Lq = pair_q_len[k];
             int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
             int32_t Lt = (int32_t)(te - ts);
-            if (Lq <= 0 || Lt <= 0) { out_e[k] = 0.0f; if (compute_jnt) out_j[k] = 0.0f; continue; }
+            if (Lq < qs_step || Lt <= 0) { out_e[k] = 0.0f; if (compute_jnt) out_j[k] = 0.0f; continue; }
             int32_t stride = Lt + 1;
             if ((int32_t)He.size() < ring_sz * stride) {
                 He.resize(ring_sz * stride); Ie.resize(ring_sz * stride);
