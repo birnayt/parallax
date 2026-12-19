@@ -35,7 +35,7 @@ from .dp import (
 from .evalue import (
     edge_corrected_area, pair_edge_corrected_area, compute_pair_areas_batch_numba, compute_tau_batch_cpu,
     solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast,
-    score_survivors_batch_numba,
+    clamped_exp_evalue, score_survivors_batch_numba,
 )
 from .engine import (
     ParallaxIndex, ParallaxModels, ParallaxBlock, index, search,
@@ -175,10 +175,10 @@ def _blastp_chunk_against_block(
             ltau = q_tau[lq]
             linv = 1.0 / np.sqrt(np.maximum(1.0, ltau))
             lae = compute_pair_areas_batch_numba(lq, lt, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True)
-            lev = bonf * cal_e.K0 * lae * np.exp(-np.minimum(700.0, (cal_e.lam0 * linv) * lse))
+            lev = clamped_exp_evalue(bonf * cal_e.K0 * lae, (cal_e.lam0 * linv) * lse)
             if use_joint_channel:
                 laj = compute_pair_areas_batch_numba(lq, lt, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True)
-                lev = np.minimum(lev, bonf * cal_j.K0 * laj * np.exp(-np.minimum(700.0, (cal_j.lam0 * linv) * lsj)))
+                lev = np.minimum(lev, clamped_exp_evalue(bonf * cal_j.K0 * laj, (cal_j.lam0 * linv) * lsj))
             need_ext = sat_w[lev <= min(evalue, 1e-3)]
             if len(need_ext) > 0:
                 ext_t, _ = _run_pref(win_q_idx[need_ext], win_q_off[need_ext], win_q_len[need_ext], k_cap)
@@ -204,10 +204,10 @@ def _blastp_chunk_against_block(
     tau_per_pair = q_tau[pair_q]
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
     p_areas_e = compute_pair_areas_batch_numba(pair_q, pair_t, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True)
-    ev_nm_e = bonf * cal_e.K0 * p_areas_e * np.exp(-np.minimum(700.0, (cal_e.lam0 * inv_sq_tau) * sc_evo))
+    ev_nm_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (cal_e.lam0 * inv_sq_tau) * sc_evo)
     if use_joint_channel:
         p_areas_j = compute_pair_areas_batch_numba(pair_q, pair_t, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True)
-        ev_nm_j = bonf * cal_j.K0 * p_areas_j * np.exp(-np.minimum(700.0, (cal_j.lam0 * inv_sq_tau) * sc_jnt))
+        ev_nm_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (cal_j.lam0 * inv_sq_tau) * sc_jnt)
         ev_nm = np.minimum(ev_nm_e, ev_nm_j)
     else:
         p_areas_j = p_areas_e
@@ -240,9 +240,9 @@ def _blastp_chunk_against_block(
         else:
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
         s_inv = inv_sq_tau[nom_idx]
-        ev_l2_e = bonf * cal_e.K0 * p_areas_e[nom_idx] * np.exp(-np.minimum(700.0, np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64)))
+        ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64))
         if use_joint_channel:
-            ev_l2_j = bonf * cal_j.K0 * p_areas_j[nom_idx] * np.exp(-np.minimum(700.0, np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64)))
+            ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64))
             l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
         else:
             l2_keep = np.nonzero(ev_l2_e <= evalue)[0]

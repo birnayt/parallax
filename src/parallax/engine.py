@@ -59,7 +59,7 @@ from .evalue import (
     EValueCalibrator, BLOSUM62_REL_ENTROPY_NATS, JOINT_REL_ENTROPY_NATS, _compute_analytical_joint_entropy,
     edge_corrected_area, compute_pair_areas_batch_numba, compute_tau_pairs_cpu, compute_tau_batch_cpu,
     solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast,
-    score_survivors_batch_numba,
+    clamped_exp_evalue, score_survivors_batch_numba,
 )
 
 # Pure-MIT pretrained weights archive (weights unchanged from v0.9.0; v0.10.0 calibration is bundled in _data/)
@@ -1261,11 +1261,11 @@ def _search_chunk_against_block(
             l_tau = win_tau[sat_w]
             l_inv_sq = 1.0 / np.sqrt(np.maximum(1.0, l_tau))
             l_ae = compute_pair_areas_batch_numba(last_q, last_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-            l_ev_e = bonf * cal_e.K0 * l_ae * np.exp(-np.minimum(700.0, (cal_e.lam0 * l_inv_sq) * l_se))
+            l_ev_e = clamped_exp_evalue(bonf * cal_e.K0 * l_ae, (cal_e.lam0 * l_inv_sq) * l_se)
             ext_thr = min(evalue, 1e-3)
             if use_joint_channel:
                 l_aj = compute_pair_areas_batch_numba(last_q, last_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
-                l_ev_j = bonf * cal_j.K0 * l_aj * np.exp(-np.minimum(700.0, (cal_j.lam0 * l_inv_sq) * l_sj))
+                l_ev_j = clamped_exp_evalue(bonf * cal_j.K0 * l_aj, (cal_j.lam0 * l_inv_sq) * l_sj)
                 need_ext = sat_w[np.minimum(l_ev_e, l_ev_j) <= ext_thr]
             else:
                 need_ext = sat_w[l_ev_e <= ext_thr]
@@ -1307,10 +1307,10 @@ def _search_chunk_against_block(
     tau_per_pair = win_tau[pair_wid]
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
     p_areas_e = compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-    ev_nom_e = bonf * cal_e.K0 * p_areas_e * np.exp(-np.minimum(700.0, (cal_e.lam0 * inv_sq_tau) * sc_evo))
+    ev_nom_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e, (cal_e.lam0 * inv_sq_tau) * sc_evo)
     if use_joint_channel:
         p_areas_j = compute_pair_areas_batch_numba(pair_q, pair_t, qdata["q_nt_lens"], ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, False)
-        ev_nom_j = bonf * cal_j.K0 * p_areas_j * np.exp(-np.minimum(700.0, (cal_j.lam0 * inv_sq_tau) * sc_jnt))
+        ev_nom_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j, (cal_j.lam0 * inv_sq_tau) * sc_jnt)
         ev_nom = np.minimum(ev_nom_e, ev_nom_j)
     else:
         p_areas_j = p_areas_e
@@ -1345,9 +1345,9 @@ def _search_chunk_against_block(
         else:
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
         s_inv = inv_sq_tau[nom_idx]
-        ev_l2_e = bonf * cal_e.K0 * p_areas_e[nom_idx] * np.exp(-np.minimum(700.0, np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64)))
+        ev_l2_e = clamped_exp_evalue(bonf * cal_e.K0 * p_areas_e[nom_idx], np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64))
         if use_joint_channel:
-            ev_l2_j = bonf * cal_j.K0 * p_areas_j[nom_idx] * np.exp(-np.minimum(700.0, np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64)))
+            ev_l2_j = clamped_exp_evalue(bonf * cal_j.K0 * p_areas_j[nom_idx], np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64))
             l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
         else:
             l2_keep = np.nonzero(ev_l2_e <= evalue)[0]

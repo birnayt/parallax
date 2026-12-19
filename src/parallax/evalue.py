@@ -630,7 +630,7 @@ class EValueCalibrator:
         score_corr = max(0.0, raw_score - delta_rev)
         area = pair_edge_corrected_area(float(q_nt_len), float(t_aa_len), float(db_total_aa), db_n_targets, self.K0, self.h_entropy, is_protein)
         ex = lam_final * score_corr
-        ev = 0.0 if ex > 700.0 else (self.K0 * area * math.exp(-ex))
+        ev = 0.0 if ex > _EXP_UNDERFLOW else (self.K0 * area * math.exp(-ex))
         bitscore = (ex - math.log(max(1e-30, self.K0))) / math.log(2.0)
         return ev, max(0.0, bitscore)
 
@@ -757,6 +757,20 @@ def solve_joint_product_mgf_ya_fast(
     )
 
 
+_EXP_UNDERFLOW = 700.0
+
+
+def clamped_exp_evalue(scale: np.ndarray | float, ex: np.ndarray) -> np.ndarray:
+    """Evaluate scale * exp(-ex) in float64 with exact 0.0 underflow when ex > _EXP_UNDERFLOW,
+    matching score_survivors_batch_numba so ev_nom <= ev_l2 <= ev_final holds monotonically."""
+    ex_f64 = np.asarray(ex, dtype=np.float64)
+    return np.where(
+        ex_f64 > _EXP_UNDERFLOW,
+        0.0,
+        np.asarray(scale, dtype=np.float64) * np.exp(-np.minimum(_EXP_UNDERFLOW, ex_f64)),
+    )
+
+
 @njit(parallel=True, cache=True)
 def score_survivors_batch_numba(
     nom_idx: np.ndarray,
@@ -806,7 +820,7 @@ def score_survivors_batch_numba(
         sc_e_c = max(0.0, float(sc_evo[k]) - max(0.0, float(rev_evo_s[ii]) - mu_re))
         le_f = min(lam_e * inv_sq, lam_e * yr)
         ex_e = le_f * sc_e_c
-        ev_e = 0.0 if ex_e > 700.0 else (bonf * K_e * areas_e[k] * math.exp(-ex_e))
+        ev_e = 0.0 if ex_e > _EXP_UNDERFLOW else (bonf * K_e * areas_e[k] * math.exp(-ex_e))
         b_e = max(0.0, (ex_e - log_Ke) * inv_ln2 - bit_pen)
 
         if use_joint:
@@ -816,7 +830,7 @@ def score_survivors_batch_numba(
             sc_j_c = max(0.0, float(sc_jnt[k]) - max(0.0, float(rev_jnt_s[ii]) - mu_rj))
             lj_f = min(lam_j * inv_sq, lam_j * min(yr, y3))
             ex_j = lj_f * sc_j_c
-            ev_j = 0.0 if ex_j > 700.0 else (bonf * K_j * areas_j[k] * math.exp(-ex_j))
+            ev_j = 0.0 if ex_j > _EXP_UNDERFLOW else (bonf * K_j * areas_j[k] * math.exp(-ex_j))
             b_j = max(0.0, (ex_j - log_Kj) * inv_ln2 - bit_pen)
             if ev_j < ev_e or (ev_j == ev_e and b_j > b_e):
                 out_ev[ii] = ev_j; out_bits[ii] = b_j; out_ch_j[ii] = 1
