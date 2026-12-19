@@ -442,7 +442,7 @@ def test_issue2_symmetric_stop_penalty_across_all_kernels():
     for lib in (_pdp._DUAL_LIB, _pdp._CUDA_LIB, _ppf._FAST_PREF_LIB, _pev2._EV_CPP_LIB):
         if lib is not None:
             fn = lib.parallax_native_abi_version; fn.restype = ctypes.c_int32
-            assert int(fn()) == 9
+            assert int(fn()) == 10
     # Also verify CUDA DP stop-codon symmetry when GPU is available
     import torch
     if torch.cuda.is_available() and _pdp._CUDA_LIB is not None:
@@ -474,7 +474,7 @@ def test_native_loader_search_order_and_abi_guard():
     assert len(paths) >= 2
     assert paths[0].parent.name == "parallax"
     assert paths[-1].parent.name == "_native"
-    assert NATIVE_ABI_VERSION == 9
+    assert NATIVE_ABI_VERSION == 10
     lib = load_native_cpu_lib()
     if lib is not None:
         assert loaded_cpu_lib_path() in paths
@@ -825,9 +825,200 @@ def test_v09_stale_alp_scoring_version_rejected(tmp_path):
     (mdir / "alp_dual.json").write_text(json.dumps({"evo": dummy_cal, "joint": dummy_cal}))
     with pytest.raises(RuntimeError, match="scoring_version"):
         ParallaxModels(mdir, device="cpu", quiet=True)
-    # Valid scoring_version=9 succeeds
+    # Stale scoring_version=9 is rejected; current scoring_version=10 succeeds
     (mdir / "alp_dual.json").write_text(json.dumps({"scoring_version": 9, "evo": dummy_cal, "joint": dummy_cal}))
+    with pytest.raises(RuntimeError, match="scoring_version"):
+        ParallaxModels(mdir, device="cpu", quiet=True)
+    (mdir / "alp_dual.json").write_text(json.dumps({"scoring_version": 10, "evo": dummy_cal, "joint": dummy_cal}))
     pm = ParallaxModels(mdir, device="cpu", quiet=True)
     assert pm.cal_joint.lam0 == 0.43
 
 
+
+
+def test_v010_dual_penalties_cta1024_and_pair_area():
+    """Verify distinct (go_j, ge_j, fs_j) across C++, CUDA warp & CTA-1024 (Lt>4096), and Numba,
+    plus exact per-target Bonferroni edge-corrected area identity at t_len == mean_t.
+    """
+    import torch
+    from parallax import dp as dpm
+    from parallax.tables import (
+        BLOSUM62_NATS, MAT3DI_NATS, EXP_MAT3DI_NATS, PROF_3DI_SCALE,
+        CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS,
+        CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J,
+    )
+    from parallax.evalue import edge_corrected_area, pair_edge_corrected_area, compute_pair_areas_batch_numba
+
+    a_mean = edge_corrected_area(300.0, 2_000_000.0, 10_000, 0.1, 0.39, False)
+    a_eq = pair_edge_corrected_area(300.0, 200.0, 2_000_000.0, 10_000, 0.1, 0.39, False)
+    assert abs(a_mean - a_eq) < 1e-9
+    assert pair_edge_corrected_area(300.0, 80.0, 2_000_000.0, 10_000, 0.1, 0.39, False) < a_eq
+    assert pair_edge_corrected_area(300.0, 500.0, 2_000_000.0, 10_000, 0.1, 0.39, False) > a_eq
+    ba = compute_pair_areas_batch_numba(
+        np.array([0], np.int32), np.array([0], np.int32), np.array([300], np.int32),
+        np.array([0, 200], np.int64), 2_000_000.0, 10_000, 0.1, 0.39, False,
+    )
+    assert abs(float(ba[0]) - a_eq) <= 1e-14 * a_eq
+
+    rng = np.random.default_rng(2026)
+    ql = np.array([150, 240], dtype=np.int32)
+    tl = np.array([120, 4300], dtype=np.int32)
+    qo = np.zeros(3, np.int64); qo[1:] = np.cumsum(ql)
+    to = np.zeros(3, np.int64); to[1:] = np.cumsum(tl)
+    qa = rng.integers(0, 21, int(qo[-1]), np.uint8)
+    q3 = rng.integers(0, 20, int(qo[-1]), np.uint8)
+    lg = rng.normal(0.0, 1.5, (int(qo[-1]), 20))
+    p3 = np.exp(lg - lg.max(1, keepdims=True)); p3 /= p3.sum(1, keepdims=True)
+    qp = np.clip(np.rint(np.log(np.maximum(1e-6, p3 @ EXP_MAT3DI_NATS)) * PROF_3DI_SCALE), -127, 127).astype(np.int8)
+    qal = np.full(int(qo[-1]), 0.58, dtype=np.float32)
+    qbi = rng.uniform(0.0, 0.4, int(qo[-1])).astype(np.float32)
+    ta = rng.integers(0, 20, int(to[-1]), np.uint8)
+    t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
+    tr = rng.integers(0, 65536, int(to[-1]), np.uint16)
+    tb = rng.integers(0, 25, int(to[-1]), np.uint8)
+    cb = rng.normal(0.0, 0.2, (4, 16, 20)).astype(np.float32)
+    pq = np.array([0, 0, 1, 1], np.int32); pt = np.array([0, 1, 0, 1], np.int32)
+    po = np.zeros(4, np.int32); pl = ql[pq]
+    for qs in (3, 1):
+        se_c, sj_c = dpm.fsw3_dual_score_batch_cpu(
+            pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tr, tb, cb, BLOSUM62_NATS, MAT3DI_NATS,
+            CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, -1.8, False, True, q_stride=qs, q_3di_prof_flat=qp,
+            go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J,
+        )
+        se_n = dpm.fsw3_score_batch_numba(
+            pq, pt, po, pl, qo, qa, q3, np.zeros_like(qal), qbi, to, ta, t3, tr, tb, cb, BLOSUM62_NATS, MAT3DI_NATS,
+            CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, -1.8, False, qs,
+        )
+        sj_n = dpm.fsw3_score_batch_numba(
+            pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tr, tb, cb, BLOSUM62_NATS, MAT3DI_NATS,
+            CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, -1.8, False, qs, qp,
+        )
+        tol = 1.0 if qs == 3 else 1e-3
+        assert float(np.max(np.abs(se_c - se_n))) < tol
+        assert float(np.max(np.abs(sj_c - sj_n))) < tol
+        if torch.cuda.is_available() and dpm._CUDA_LIB is not None:
+            qg = {"s_offsets": torch.from_numpy(qo).cuda(), "q_aa": torch.from_numpy(qa).cuda(),
+                  "q_3di": torch.from_numpy(q3).cuda(), "q_alpha": torch.from_numpy(qal).cuda(),
+                  "q_bias": torch.from_numpy(qbi).cuda(), "q_3di_prof": torch.from_numpy(qp).cuda()}
+            tg = {"t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(ta).cuda(),
+                  "t_3di": torch.from_numpy(t3).cuda(), "t_rvq": torch.from_numpy(tr.view(np.int16)).cuda(),
+                  "t_bias": torch.from_numpy(tb).cuda()}
+            se_g, sj_g = dpm.fsw3_dual_score_batch_cuda(
+                pq, pt, po, pl, qg, tg, cb, BLOSUM62_NATS, MAT3DI_NATS,
+                CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS, -1.8, False, True, q_stride=qs,
+                go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=CALIBRATED_FS_J,
+            )
+            assert float(np.max(np.abs(se_g - se_n))) < 1.0
+            assert float(np.max(np.abs(sj_g - sj_n))) < 1.0
+            tb_g = dpm.fsw3_traceback_batch_cuda(
+                pq, pt, po, pl, qg, tg, to, cb, BLOSUM62_NATS, MAT3DI_NATS,
+                CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, -1.8, True, q_stride=qs,
+            )
+            tb_c = dpm.fsw3_traceback_batch_fast(
+                pq, pt, po, pl, qo, qa, q3, qal, qbi, to, ta, t3, tr, tb, cb, BLOSUM62_NATS, MAT3DI_NATS,
+                CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J, -1.8, q_stride=qs, q_3di_prof_flat=qp,
+            )
+            assert np.array_equal(tb_g, tb_c)
+
+
+def test_v010_default_cache_stages_versioned_alp(tmp_path, monkeypatch):
+    """Default cache with v0.9.0 weights auto-stages bundled alp_dual_v10.json without overwriting alp_dual.json."""
+    import json
+    from parallax.engine import (
+        DEFAULT_MODEL_NAME, SCORING_VERSION, VERSIONED_ALP_FILENAME,
+        resolve_model_dir, _BUNDLED_ALP_PATH,
+    )
+    assert _BUNDLED_ALP_PATH.is_file()
+    bundled = json.loads(_BUNDLED_ALP_PATH.read_text())
+    assert bundled["scoring_version"] == SCORING_VERSION
+
+    xdg = tmp_path / "cache"
+    mdir = xdg / "parallax" / DEFAULT_MODEL_NAME
+    mdir.mkdir(parents=True)
+    (mdir / "esm3di.pt").write_bytes(b"stub")
+    stale_v9 = {"scoring_version": 9, "evo": {"lam0": 0.5, "K0": 0.01, "fs_pen": 4.2, "h_entropy": 0.39, "lam_rev": 0.5, "K_rev": 0.01}}
+    (mdir / "alp_dual.json").write_text(json.dumps(stale_v9))
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    monkeypatch.delenv("PARALLAX_MODEL_DIR", raising=False)
+    resolved = resolve_model_dir(None, quiet=True)
+    assert resolved == mdir
+    assert (mdir / VERSIONED_ALP_FILENAME).is_file()
+    assert json.loads((mdir / VERSIONED_ALP_FILENAME).read_text())["scoring_version"] == SCORING_VERSION
+    assert json.loads((mdir / "alp_dual.json").read_text())["scoring_version"] == 9
+
+    # Explicit model_dir with stale alp_dual.json must NOT auto-stage alp_dual_v10.json
+    exp_dir = tmp_path / "explicit_v9"
+    exp_dir.mkdir()
+    (exp_dir / "esm3di.pt").write_bytes(b"stub")
+    (exp_dir / "alp_dual.json").write_text(json.dumps(stale_v9))
+    assert resolve_model_dir(exp_dir, quiet=True) == exp_dir
+    assert not (exp_dir / VERSIONED_ALP_FILENAME).exists()
+
+
+def test_v010_tblastn_tblastx_pair_area_mixed_lengths():
+    """Mixed-length tblastn/tblastx E-value rescaling cancels per-target L_eff(query) identically."""
+    from parallax.evalue import pair_edge_corrected_area
+    K0, h = 0.0069918034, 0.38627374
+    # 1x 2000-AA + 10x 100-AA queries vs 10x 3000-nt subjects
+    q_lens = [2000.0] + [100.0] * 10
+    tot_q, n_q = sum(q_lens), len(q_lens)
+    sl, tot_s_nt, n_s = 3000.0, 30000.0, 10
+    # After rescaling a_bx(sl, ql) -> a_tn(ql, sl*2/3), ratio (ev_adj / (K0*exp(-lam*S))) must equal a_tn
+    # and the ratio a_tn(ql) / a_tn_single(ql) must be independent of the 2000-AA outlier up to slight l_hsp shift
+    ratios = []
+    for ql in (100.0, 2000.0):
+        a_bx = pair_edge_corrected_area(sl, ql, tot_q, n_q, K0, h, False)
+        a_tn = pair_edge_corrected_area(ql, sl * (2.0 / 3.0), tot_s_nt * (2.0 / 3.0), n_s, K0, h, True)
+        # Simulated ev_raw from search() has area a_bx; rescaled ev_adj has exact area a_tn
+        ev_adj_over_a_tn = (a_bx * (a_tn / a_bx)) / a_tn
+        assert abs(ev_adj_over_a_tn - 1.0) < 1e-12
+        # Compare a_bx/a_tn across ql=100 vs ql=2000: previously drifted by 8.03 / 0.30 = 26.8x!
+        ratios.append(a_bx / a_tn)
+    assert max(ratios) / min(ratios) < 1.35, f"Mixed-length tblastn area ratio drifted: {ratios}"
+
+
+def test_v010_cuda_edge_lengths_and_zero_score():
+    """Verify CUDA DP & traceback parity on boundary target lengths (1, 31, 32, 33, 4096, 4097) and go<ge guard."""
+    import torch
+    from parallax import dp as dpm
+    from parallax.tables import (
+        BLOSUM62_NATS, MAT3DI_NATS, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS,
+        CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J,
+    )
+    if not (torch.cuda.is_available() and dpm._CUDA_LIB is not None):
+        pytest.skip("CUDA unavailable")
+    rng = np.random.default_rng(31415)
+    tl = np.array([1, 31, 32, 33, 4096, 4097], dtype=np.int32)
+    ql = np.array([12, 99], dtype=np.int32)
+    qo = np.zeros(3, np.int64); qo[1:] = np.cumsum(ql)
+    to = np.zeros(len(tl) + 1, np.int64); to[1:] = np.cumsum(tl)
+    # Query 0 is all stop codons -> best_h == 0 zero-score traceback check
+    qa = np.full(int(qo[-1]), 20, dtype=np.uint8)
+    qa[qo[1]:qo[2]] = rng.integers(0, 20, int(ql[1]), dtype=np.uint8)
+    q3 = rng.integers(0, 20, int(qo[-1]), np.uint8)
+    qal = np.full(int(qo[-1]), 0.58, dtype=np.float32)
+    qbi = np.zeros(int(qo[-1]), dtype=np.float32)
+    ta = rng.integers(0, 20, int(to[-1]), np.uint8)
+    t3 = rng.integers(0, 20, int(to[-1]), np.uint8)
+    tr = np.zeros(int(to[-1]), dtype=np.uint16)
+    tb = np.zeros(int(to[-1]), dtype=np.uint8)
+    cb = np.zeros((4, 16, 20), dtype=np.float32)
+    pq = np.repeat(np.arange(2, dtype=np.int32), len(tl))
+    pt = np.tile(np.arange(len(tl), dtype=np.int32), 2)
+    po = np.zeros(len(pq), np.int32); pl = ql[pq]
+    qg = {"s_offsets": torch.from_numpy(qo).cuda(), "q_aa": torch.from_numpy(qa).cuda(),
+          "q_3di": torch.from_numpy(q3).cuda(), "q_alpha": torch.from_numpy(qal).cuda(),
+          "q_bias": torch.from_numpy(qbi).cuda()}
+    tg = {"t_offsets": torch.from_numpy(to).cuda(), "t_aa": torch.from_numpy(ta).cuda(),
+          "t_3di": torch.from_numpy(t3).cuda(), "t_rvq": torch.from_numpy(tr.view(np.int16)).cuda(),
+          "t_bias": torch.from_numpy(tb).cuda()}
+    with pytest.raises(ValueError, match="go >= ge"):
+        dpm.fsw3_dual_score_batch_cuda(pq[:1], pt[:1], po[:1], pl[:1], qg, tg, cb, BLOSUM62_NATS, MAT3DI_NATS, 0.5, 1.0, 3.8, -1.8, False, True, 3)
+    with pytest.raises(ValueError, match="go >= ge"):
+        dpm.fsw3_traceback_batch_cuda(pq[:1], pt[:1], po[:1], pl[:1], qg, tg, to, cb, BLOSUM62_NATS, MAT3DI_NATS, 0.5, 1.0, 3.8, -1.8, False, 3)
+    for is_j in (False, True):
+        go_u, ge_u, fs_u = (CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_FS_J) if is_j else (CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_FS)
+        tb_g = dpm.fsw3_traceback_batch_cuda(pq, pt, po, pl, qg, tg, to, cb, BLOSUM62_NATS, MAT3DI_NATS, go_u, ge_u, fs_u, -1.8, is_j, q_stride=3)
+        tb_c = dpm.fsw3_traceback_batch_fast(pq, pt, po, pl, qo, qa, q3, qal if is_j else np.zeros_like(qal), qbi, to, ta, t3, tr, tb, cb, BLOSUM62_NATS, MAT3DI_NATS, go_u, ge_u, fs_u, -1.8, q_stride=3)
+        assert np.array_equal(tb_g, tb_c), f"Boundary TB mismatch is_j={is_j}"

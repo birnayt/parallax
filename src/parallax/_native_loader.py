@@ -1,6 +1,6 @@
 """Shared ABI-checked native library loader for PARALLAX.
 
-Search order for the CPU C++ library (ABI v9):
+Search order for the CPU C++ library (ABI v10):
   1. User-compiled `parallax build-native` binary in `parallax/` (enables local AVX-512 / custom OpenMP).
   2. Precompiled portable binary bundled in the wheel at `parallax/_native/`.
 Stale binaries from older releases (mismatched `parallax_native_abi_version`) are safely skipped.
@@ -11,7 +11,7 @@ import ctypes
 import sys
 from pathlib import Path
 
-NATIVE_ABI_VERSION = 9
+NATIVE_ABI_VERSION = 10
 _PKG_DIR = Path(__file__).parent
 _CACHED_CPU_LIB: ctypes.CDLL | None = None
 _CACHED_CPU_PATH: Path | None = None

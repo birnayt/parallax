@@ -24,7 +24,11 @@ for idx, aa in enumerate(_GENETIC_CODE_STR):
 CALIBRATED_W_3DI_MAX = 0.58
 CALIBRATED_GO = 3.8
 CALIBRATED_GE = 0.55
-CALIBRATED_FS = 4.2
+CALIBRATED_FS = 3.8
+# Joint soft-3Di channel penalties scaled by Karlin-Altschul dynamic-range ratio (~0.63 of evo)
+CALIBRATED_GO_J = 2.4
+CALIBRATED_GE_J = 0.35
+CALIBRATED_FS_J = 2.4
 CALIBRATED_STOP_PEN = -1.8
 PROF_3DI_SCALE = 16.0  # Exact power-of-2 int8 quantization scale (1/16 nat, [-7.94, +7.94] nats; zero clipping)
 

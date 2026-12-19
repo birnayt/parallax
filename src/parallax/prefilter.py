@@ -15,7 +15,7 @@ import math
 import numpy as np
 from numba import njit, prange
 
-from .dp import _CUDA_LIB, _ensure_cuda_tables
+from .dp import _CUDA_LIB, _ensure_cuda_tables, _get_cuda_l2_sm
 from ._native_loader import load_native_cpu_lib as _load_cpu_lib
 
 from .tables import AA_ALPHABET
@@ -379,11 +379,13 @@ if _lib is not None:
 _HAS_CUDA_PREF = False
 if _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_prefilter_unified"):
     _CUDA_LIB.parallax_cuda_prefilter_unified.argtypes = (
-        [ctypes.c_int32] + [ctypes.c_void_p] * 31
+        [ctypes.c_int32]
+        + [ctypes.c_void_p] * 10 + [ctypes.c_int32] + [ctypes.c_void_p]
+        + [ctypes.c_void_p] * 18
         + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_float, ctypes.c_int32, ctypes.c_int32]
         + [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
-        + [ctypes.c_int32]
-        + [ctypes.c_void_p] * 5
+        + [ctypes.c_int32] * 5
+        + [ctypes.c_void_p] * 12
     )
     _CUDA_LIB.parallax_cuda_prefilter_unified.restype = ctypes.c_int
     _HAS_CUDA_PREF = True
@@ -449,53 +451,93 @@ def prefilter_unified_cuda(
     w_m11: int = 6, n_m11_keys: int = N_M11_6, w_3di: int = 5, n_3di_keys: int = N_3DI_5,
     q_stride: int = 3,
 ):
-    """GPU persistent-CTA unified dual-alphabet prefilter (exact parity with C++ & Numba, multi-GPU safe!)."""
+    """Multi-CTA L2-resident packed-target GPU prefilter (exact parity with C++ & Numba, multi-GPU safe!)."""
     import torch
     W = len(win_q_idx)
-    if W == 0 or n_targets <= 0:
-        return np.full((W, top_k_out), -1, dtype=np.int32), np.zeros((W, top_k_out), dtype=np.float32)
+    if W == 0 or n_targets <= 0 or top_k_out <= 0:
+        return np.full((W, max(0, top_k_out)), -1, dtype=np.int32), np.zeros((W, max(0, top_k_out)), dtype=np.float32)
 
     dev = q_gpu["q_aa"].device
-    torch.cuda.set_device(dev.index if dev.index is not None else torch.cuda.current_device())
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    torch.cuda.set_device(dev_idx)
     _ensure_cuda_tables(rvq_cb, b62, m3di, device=dev)
+    l2_bytes, sm_count = _get_cuda_l2_sm(dev_idx)
 
+    # Lazily build packed uint32 (t_aa | t_3di<<8 | t_bias<<16) in csr_gpu (freed on release_transient)
+    has_tb = bool(t_gpu["t_bias"] is not None and t_gpu["t_bias"].numel() > 0)
+    tp32 = csr_gpu.get("t_pack_u32")
+    if tp32 is None or tp32.numel() != t_gpu["t_aa"].numel():
+        n_aa = int(t_gpu["t_aa"].numel())
+        tp32 = torch.empty(n_aa, dtype=torch.int32, device=dev)
+        tb_ptr = t_gpu["t_bias"].data_ptr() if has_tb else 0
+        rc = _CUDA_LIB.parallax_cuda_pack_target_u32(
+            n_aa, t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr, tp32.data_ptr(),
+        )
+        if rc != 0:
+            raise RuntimeError(f"CUDA pack_target_u32 failed with error {rc}")
+        csr_gpu["t_pack_u32"] = tp32
+
+    wl_np = np.ascontiguousarray(win_q_len, dtype=np.int32)
     wq_t = torch.from_numpy(np.ascontiguousarray(win_q_idx, dtype=np.int32)).to(dev, non_blocking=True)
     wo_t = torch.from_numpy(np.ascontiguousarray(win_q_off, dtype=np.int32)).to(dev, non_blocking=True)
-    wl_t = torch.from_numpy(np.ascontiguousarray(win_q_len, dtype=np.int32)).to(dev, non_blocking=True)
+    wl_t = torch.from_numpy(wl_np).to(dev, non_blocking=True)
 
-    free_b, _ = torch.cuda.mem_get_info(dev)
-    max_ctas_mem = max(1, int((free_b // 4) // max(1, int(n_targets) * 16)))
-    n_ctas = min(W, 264, max_ctas_mem)
-    b1_scr = torch.zeros((n_ctas, n_targets), dtype=torch.int64, device=dev)
-    b2_scr = torch.zeros((n_ctas, n_targets), dtype=torch.int32, device=dev)
-    tch_scr = torch.empty((n_ctas, n_targets), dtype=torch.int32, device=dev)
+    # Keep per-window (s_b1 u64 + s_b2 u32) comfortably inside L2 cache (~1/6 of L2 size)
+    free_b, _ = torch.cuda.mem_get_info(dev_idx)
+    per_win_b = max(1, int(n_targets) * 12)
+    s_win_l2 = max(1, (l2_bytes // 6) // per_win_b)
+    max_fin = 65536
+    max_q_len = int(wl_np.max()) if W > 0 else 1
+    max_tpw = max(65536, max_q_len * 32)
+    task_b_per_win = max_tpw * 16 + max_fin * 8 + 4 * 1024 * 1024
+    s_win_mem = max(1, int((free_b // 4) // (per_win_b + task_b_per_win)))
+    s_win = max(1, min(W, 64, s_win_l2, s_win_mem))
+    g_ctas = max(1, (sm_count * 4) // s_win)
+    g_tk = max(1, min(sm_count * 2, (int(n_targets) + 4095) // 4096))
+    b1_scr = torch.zeros((s_win, n_targets), dtype=torch.int64, device=dev)
+    b2_scr = torch.zeros((s_win, n_targets), dtype=torch.int32, device=dev)
+    ntasks_g = torch.empty(s_win, dtype=torch.int32, device=dev)
+    cursors_g = torch.empty(s_win * 2, dtype=torch.int32, device=dev)
+    ghist_g = torch.empty((s_win, 256), dtype=torch.int32, device=dev)
+    gnfin_g = torch.empty(s_win, dtype=torch.int32, device=dev)
+    gft_g = torch.empty((s_win, max_fin), dtype=torch.int32, device=dev)
+    gfs_g = torch.empty((s_win, max_fin), dtype=torch.float32, device=dev)
+    ovf_g = torch.zeros(1, dtype=torch.int32, device=dev)
     cand_t_g = torch.empty((W, top_k_out), dtype=torch.int32, device=dev)
     cand_s_g = torch.empty((W, top_k_out), dtype=torch.float32, device=dev)
 
-    tb_ptr = t_gpu["t_bias"].data_ptr() if (t_gpu["t_bias"] is not None and t_gpu["t_bias"].numel() > 0) else 0
-    rc = _CUDA_LIB.parallax_cuda_prefilter_unified(
-        int(W), wq_t.data_ptr(), wo_t.data_ptr(), wl_t.data_ptr(),
-        q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
-        q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
-        t_gpu["t_offsets"].data_ptr(), t_gpu["t_aa"].data_ptr(), t_gpu["t_3di"].data_ptr(), tb_ptr,
-        csr_gpu["aa2m11"].data_ptr(),
-        csr_gpu["m6_ind"].data_ptr(), csr_gpu["m6_t"].data_ptr(), csr_gpu["m6_p"].data_ptr(),
-        csr_gpu["m6s_ind"].data_ptr(), csr_gpu["m6s_t"].data_ptr(), csr_gpu["m6s_p"].data_ptr(),
-        csr_gpu["m6a_ind"].data_ptr(), csr_gpu["m6a_t"].data_ptr(), csr_gpu["m6a_p"].data_ptr(),
-        csr_gpu["m6b_ind"].data_ptr(), csr_gpu["m6b_t"].data_ptr(), csr_gpu["m6b_p"].data_ptr(),
-        csr_gpu["d5_ind"].data_ptr(), csr_gpu["d5_t"].data_ptr(), csr_gpu["d5_p"].data_ptr(),
-        csr_gpu["d5s_ind"].data_ptr(), csr_gpu["d5s_t"].data_ptr(), csr_gpu["d5s_p"].data_ptr(),
-        int(n_targets), int(top_k_out), int(max_df), float(min_u_score),
-        1 if use_aa else 0, 1 if use_3di else 0,
-        int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride), int(n_ctas),
-        b1_scr.data_ptr(), b2_scr.data_ptr(), tch_scr.data_ptr(),
-        cand_t_g.data_ptr(), cand_s_g.data_ptr(),
-    )
-    if rc != 0:
-        raise RuntimeError(f"CUDA unified prefilter kernel launch failed with error {rc}")
-    torch.cuda.synchronize(dev)
+    while True:
+        tasks_g = torch.empty((s_win, max_tpw, 2), dtype=torch.int64, device=dev)
+        rc = _CUDA_LIB.parallax_cuda_prefilter_unified(
+            int(W), wq_t.data_ptr(), wo_t.data_ptr(), wl_t.data_ptr(),
+            q_gpu["s_offsets"].data_ptr(), q_gpu["q_aa"].data_ptr(), q_gpu["q_3di"].data_ptr(),
+            q_gpu["q_alpha"].data_ptr(), q_gpu["q_bias"].data_ptr(),
+            t_gpu["t_offsets"].data_ptr(), tp32.data_ptr(), 1 if has_tb else 0,
+            csr_gpu["aa2m11"].data_ptr(),
+            csr_gpu["m6_ind"].data_ptr(), csr_gpu["m6_t"].data_ptr(), csr_gpu["m6_p"].data_ptr(),
+            csr_gpu["m6s_ind"].data_ptr(), csr_gpu["m6s_t"].data_ptr(), csr_gpu["m6s_p"].data_ptr(),
+            csr_gpu["m6a_ind"].data_ptr(), csr_gpu["m6a_t"].data_ptr(), csr_gpu["m6a_p"].data_ptr(),
+            csr_gpu["m6b_ind"].data_ptr(), csr_gpu["m6b_t"].data_ptr(), csr_gpu["m6b_p"].data_ptr(),
+            csr_gpu["d5_ind"].data_ptr(), csr_gpu["d5_t"].data_ptr(), csr_gpu["d5_p"].data_ptr(),
+            csr_gpu["d5s_ind"].data_ptr(), csr_gpu["d5s_t"].data_ptr(), csr_gpu["d5s_p"].data_ptr(),
+            int(n_targets), int(top_k_out), int(max_df), float(min_u_score),
+            1 if use_aa else 0, 1 if use_3di else 0,
+            int(w_m11), int(n_m11_keys), int(w_3di), int(n_3di_keys), int(q_stride),
+            int(s_win), int(g_ctas), int(g_tk), int(max_tpw), int(max_fin),
+            tasks_g.data_ptr(), ntasks_g.data_ptr(), cursors_g.data_ptr(),
+            ghist_g.data_ptr(), gnfin_g.data_ptr(), gft_g.data_ptr(), gfs_g.data_ptr(), ovf_g.data_ptr(),
+            b1_scr.data_ptr(), b2_scr.data_ptr(), cand_t_g.data_ptr(), cand_s_g.data_ptr(),
+        )
+        if rc < 0:
+            # Lossless task-buffer resize on overflow (e.g., ultra-long blastp query)
+            max_tpw = max(max_tpw * 2, (-rc) + 4096)
+            b1_scr.zero_(); b2_scr.zero_()
+            del tasks_g
+            continue
+        if rc != 0:
+            raise RuntimeError(f"CUDA unified prefilter kernel launch failed with error {rc}")
+        break
     return cand_t_g.cpu().numpy(), cand_s_g.cpu().numpy()
-
 
 def prefilter_unified_fast(
     win_q_idx, win_q_off, win_q_len,

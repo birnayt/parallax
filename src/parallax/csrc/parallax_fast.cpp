@@ -55,7 +55,7 @@ static inline void _parallax_parallel_chunks(int32_t n_items, int32_t chunk, Wor
 
 extern "C" {
 
-int32_t parallax_native_abi_version() { return 9; }
+int32_t parallax_native_abi_version() { return 10; }
 
 // =============================================================================
 // 1. 32-WIDE AVX-512 INT16 (OR PORTABLE OPENMP) FUSED DUAL-CHANNEL 3-PHASE FSW DP
@@ -84,6 +84,9 @@ void fsw3_dual_int16_avx512(
     float ge,
     float fs,
     float stop_pen,
+    float go_j,
+    float ge_j,
+    float fs_j,
     int32_t reverse_target,
     int32_t compute_jnt,
     const int8_t* q_3di_prof_flat,
@@ -97,6 +100,9 @@ void fsw3_dual_int16_avx512(
     const int16_t i_go = (int16_t)std::lround(go * SC);
     const int16_t i_ge = (int16_t)std::lround(ge * SC);
     const int16_t i_fs = (int16_t)std::lround(fs * SC);
+    const int16_t i_go_j = (int16_t)std::lround(go_j * SC);
+    const int16_t i_ge_j = (int16_t)std::lround(ge_j * SC);
+    const int16_t i_fs_j = (int16_t)std::lround(fs_j * SC);
     const int16_t i_stop = (int16_t)std::lround(stop_pen * SC);
     const int16_t i_unk = (int16_t)std::lround(-0.25f * SC);
     const int16_t NEG_INF = -16000;
@@ -167,6 +173,9 @@ void fsw3_dual_int16_avx512(
             const __m512i v_go = _mm512_set1_epi16(i_go);
             const __m512i v_ge = _mm512_set1_epi16(i_ge);
             const __m512i v_fs = _mm512_set1_epi16(i_fs);
+            const __m512i v_go_j = _mm512_set1_epi16(i_go_j);
+            const __m512i v_ge_j = _mm512_set1_epi16(i_ge_j);
+            const __m512i v_fs_j = _mm512_set1_epi16(i_fs_j);
 
             for (int r = 0; r < 8; ++r) {
                 int16_t* hre = He_buf.data() + r * row_stride;
@@ -294,12 +303,12 @@ void fsw3_dual_int16_avx512(
                         __m512i v_sj = _mm512_load_si512(sj_arr);
                         __m512i v_pmj = v_zero;
                         if (has_m3) v_pmj = _mm512_max_epi16(v_pmj, _mm512_loadu_si512(Hj_m3 + jm1 * 32));
-                        if (has_m2) v_pmj = _mm512_max_epi16(v_pmj, _mm512_subs_epi16(_mm512_loadu_si512(Hj_m2 + jm1 * 32), v_fs));
-                        if (has_m4) v_pmj = _mm512_max_epi16(v_pmj, _mm512_subs_epi16(_mm512_loadu_si512(Hj_m4 + jm1 * 32), v_fs));
+                        if (has_m2) v_pmj = _mm512_max_epi16(v_pmj, _mm512_subs_epi16(_mm512_loadu_si512(Hj_m2 + jm1 * 32), v_fs_j));
+                        if (has_m4) v_pmj = _mm512_max_epi16(v_pmj, _mm512_subs_epi16(_mm512_loadu_si512(Hj_m4 + jm1 * 32), v_fs_j));
                         __m512i v_mj = _mm512_adds_epi16(v_pmj, v_sj);
-                        v_Ej = _mm512_max_epi16(_mm512_subs_epi16(v_Hj_prev, v_go), _mm512_subs_epi16(v_Ej, v_ge));
+                        v_Ej = _mm512_max_epi16(_mm512_subs_epi16(v_Hj_prev, v_go_j), _mm512_subs_epi16(v_Ej, v_ge_j));
                         __m512i v_Ij = v_neg;
-                        if (has_m3) v_Ij = _mm512_max_epi16(_mm512_subs_epi16(_mm512_loadu_si512(Hj_m3 + j * 32), v_go), _mm512_subs_epi16(_mm512_loadu_si512(Ij_m3 + j * 32), v_ge));
+                        if (has_m3) v_Ij = _mm512_max_epi16(_mm512_subs_epi16(_mm512_loadu_si512(Hj_m3 + j * 32), v_go_j), _mm512_subs_epi16(_mm512_loadu_si512(Ij_m3 + j * 32), v_ge_j));
                         __m512i v_hj = _mm512_max_epi16(v_zero, _mm512_max_epi16(v_mj, _mm512_max_epi16(v_Ej, v_Ij)));
                         _mm512_storeu_si512(Hj_cur + j * 32, v_hj);
                         _mm512_storeu_si512(Ij_cur + j * 32, v_Ij);
@@ -326,6 +335,9 @@ void fsw3_dual_int16_avx512(
     const int16_t i_go = (int16_t)std::lround(go * SC);
     const int16_t i_ge = (int16_t)std::lround(ge * SC);
     const int16_t i_fs = (int16_t)std::lround(fs * SC);
+    const int16_t i_go_j = (int16_t)std::lround(go_j * SC);
+    const int16_t i_ge_j = (int16_t)std::lround(ge_j * SC);
+    const int16_t i_fs_j = (int16_t)std::lround(fs_j * SC);
     const int16_t i_stop = (int16_t)std::lround(stop_pen * SC);
     const int16_t i_unk = (int16_t)std::lround(-0.25f * SC);
     const int16_t NEG_INF = -16000;
@@ -396,6 +408,9 @@ void fsw3_dual_int16_avx512(
             const __m256i v_go = _mm256_set1_epi16(i_go);
             const __m256i v_ge = _mm256_set1_epi16(i_ge);
             const __m256i v_fs = _mm256_set1_epi16(i_fs);
+            const __m256i v_go_j = _mm256_set1_epi16(i_go_j);
+            const __m256i v_ge_j = _mm256_set1_epi16(i_ge_j);
+            const __m256i v_fs_j = _mm256_set1_epi16(i_fs_j);
 
             for (int r = 0; r < 8; ++r) {
                 int16_t* hre = He_buf.data() + r * row_stride;
@@ -523,12 +538,12 @@ void fsw3_dual_int16_avx512(
                         __m256i v_sj = _mm256_load_si256((const __m256i*)sj_arr);
                         __m256i v_pmj = v_zero;
                         if (has_m3) v_pmj = _mm256_max_epi16(v_pmj, _mm256_loadu_si256((const __m256i*)(Hj_m3 + jm1 * 16)));
-                        if (has_m2) v_pmj = _mm256_max_epi16(v_pmj, _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m2 + jm1 * 16)), v_fs));
-                        if (has_m4) v_pmj = _mm256_max_epi16(v_pmj, _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m4 + jm1 * 16)), v_fs));
+                        if (has_m2) v_pmj = _mm256_max_epi16(v_pmj, _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m2 + jm1 * 16)), v_fs_j));
+                        if (has_m4) v_pmj = _mm256_max_epi16(v_pmj, _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m4 + jm1 * 16)), v_fs_j));
                         __m256i v_mj = _mm256_adds_epi16(v_pmj, v_sj);
-                        v_Ej = _mm256_max_epi16(_mm256_subs_epi16(v_Hj_prev, v_go), _mm256_subs_epi16(v_Ej, v_ge));
+                        v_Ej = _mm256_max_epi16(_mm256_subs_epi16(v_Hj_prev, v_go_j), _mm256_subs_epi16(v_Ej, v_ge_j));
                         __m256i v_Ij = v_neg;
-                        if (has_m3) v_Ij = _mm256_max_epi16(_mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m3 + j * 16)), v_go), _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Ij_m3 + j * 16)), v_ge));
+                        if (has_m3) v_Ij = _mm256_max_epi16(_mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Hj_m3 + j * 16)), v_go_j), _mm256_subs_epi16(_mm256_loadu_si256((const __m256i*)(Ij_m3 + j * 16)), v_ge_j));
                         __m256i v_hj = _mm256_max_epi16(v_zero, _mm256_max_epi16(v_mj, _mm256_max_epi16(v_Ej, v_Ij)));
                         _mm256_storeu_si256((__m256i*)(Hj_cur + j * 16), v_hj);
                         _mm256_storeu_si256((__m256i*)(Ij_cur + j * 16), v_Ij);
@@ -616,10 +631,10 @@ void fsw3_dual_int16_avx512(
                     if (compute_jnt) {
                         float pmj = 0.0f;
                         if (i >= 3) pmj = std::max(pmj, Hj[im3 * rs + jm1]);
-                        if (i >= 2) pmj = std::max(pmj, Hj[im2 * rs + jm1] - fs);
-                        if (i >= 4) pmj = std::max(pmj, Hj[im4 * rs + jm1] - fs);
-                        Ej = std::max(Hj[cur * rs + jm1] - go, Ej - ge);
-                        float Ijv = (i >= 3) ? std::max(Hj[im3 * rs + j] - go, Ij[im3 * rs + j] - ge) : -1e9f;
+                        if (i >= 2) pmj = std::max(pmj, Hj[im2 * rs + jm1] - fs_j);
+                        if (i >= 4) pmj = std::max(pmj, Hj[im4 * rs + jm1] - fs_j);
+                        Ej = std::max(Hj[cur * rs + jm1] - go_j, Ej - ge_j);
+                        float Ijv = (i >= 3) ? std::max(Hj[im3 * rs + j] - go_j, Ij[im3 * rs + j] - ge_j) : -1e9f;
                         float hjv = std::max(0.0f, std::max(pmj + sj, std::max(Ej, Ijv)));
                         Hj[cur * rs + j] = hjv; Ij[cur * rs + j] = Ijv;
                         if (hjv > best_j) best_j = hjv;
@@ -651,6 +666,7 @@ void fsw3_dual_fp32_scalar_cpp(
     const uint16_t* t_rvq_flat, const uint8_t* t_bias_flat,
     const float* rvq_cb, const float* b62, const float* m3di,
     float go, float ge, float fs, float stop_pen,
+    float go_j, float ge_j, float fs_j,
     int32_t reverse_target, int32_t compute_jnt, int32_t q_stride,
     const int8_t* q_3di_prof_flat,
     float* out_e, float* out_j
@@ -738,11 +754,11 @@ void fsw3_dual_fp32_scalar_cpp(
                     if (compute_jnt) {
                         float mj = Hjp1[j - 1];
                         if (qs_step == 3) {
-                            mj = std::max(mj, std::max(Hjp2[j - 1] - fs, Hjp4[j - 1] - fs));
+                            mj = std::max(mj, std::max(Hjp2[j - 1] - fs_j, Hjp4[j - 1] - fs_j));
                         }
                         mj += sj;
-                        float ij = std::max(Hjp1[j] - go, Ijp1[j] - ge);
-                        Ej = std::max(Hjc[j - 1] - go, Ej - ge);
+                        float ij = std::max(Hjp1[j] - go_j, Ijp1[j] - ge_j);
+                        Ej = std::max(Hjc[j - 1] - go_j, Ej - ge_j);
                         float hj = std::max(0.0f, std::max(mj, std::max(ij, Ej)));
                         Hjc[j] = hj; Ijc[j] = ij;
                         if (hj > best_j) best_j = hj;
@@ -836,17 +852,42 @@ int64_t build_block_seed_csr_cpp(
 ) {
     const int32_t n_keys = (tbl < 4) ? n_m11_keys : n_3di_keys;
     const int32_t st = (stride < 1) ? 1 : stride;
+    const bool fits_u32 = (n_targets <= 0) || (t_offsets[n_targets] < (1LL << 31));
     if (mode == 0) {
+        if (fits_u32) {
+            std::vector<std::atomic<uint32_t>> cnt((size_t)n_keys);
+            _parallax_parallel_chunks(n_keys, 16384, [&](auto&& _next) {
+                int32_t _b0, _b1; while (_next(_b0, _b1))
+                for (int32_t i = _b0; i < _b1; ++i) cnt[i].store(0u, std::memory_order_relaxed);
+            });
+            _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
+                int32_t _b0, _b1; while (_next(_b0, _b1))
+                for (int32_t ti = _b0; ti < _b1; ++ti) {
+                    int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+                    const uint8_t* aa = t_aa + ts; const uint8_t* s3 = t_3di + ts;
+                    for (int32_t pos = 0; pos < Lt; pos += st) {
+                        int32_t k = (tbl < 4)
+                            ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
+                            : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
+                        if (k >= 0) cnt[k].fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            });
+            int64_t acc = 0; indptr[0] = 0;
+            for (int32_t i = 0; i < n_keys; ++i) {
+                int64_t c = (int64_t)cnt[i].load(std::memory_order_relaxed);
+                if (max_df > 0 && c > max_df) c = 0;
+                acc += c; indptr[i + 1] = acc;
+            }
+            return acc;
+        }
         std::vector<std::atomic<int64_t>> cnt((size_t)n_keys);
         for (int32_t i = 0; i < n_keys; ++i) cnt[i].store(0, std::memory_order_relaxed);
         _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
-            int32_t _b0, _b1;
-            while (_next(_b0, _b1))
+            int32_t _b0, _b1; while (_next(_b0, _b1))
             for (int32_t ti = _b0; ti < _b1; ++ti) {
-                int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
-                int32_t Lt = (int32_t)(te - ts);
-                const uint8_t* aa = t_aa + ts;
-                const uint8_t* s3 = t_3di + ts;
+                int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+                const uint8_t* aa = t_aa + ts; const uint8_t* s3 = t_3di + ts;
                 for (int32_t pos = 0; pos < Lt; pos += st) {
                     int32_t k = (tbl < 4)
                         ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
@@ -855,35 +896,52 @@ int64_t build_block_seed_csr_cpp(
                 }
             }
         });
-        int64_t acc = 0;
-        indptr[0] = 0;
+        int64_t acc = 0; indptr[0] = 0;
         for (int32_t i = 0; i < n_keys; ++i) {
             int64_t c = cnt[i].load(std::memory_order_relaxed);
             if (max_df > 0 && c > max_df) c = 0;
-            acc += c;
-            indptr[i + 1] = acc;
+            acc += c; indptr[i + 1] = acc;
         }
         return acc;
     } else {
-        // Atomic scatter fill (order inside a posting list does not affect our 100% order-independent 2-pass prefilter!)
+        if (fits_u32) {
+            std::vector<std::atomic<uint32_t>> cur((size_t)n_keys);
+            _parallax_parallel_chunks(n_keys, 16384, [&](auto&& _next) {
+                int32_t _b0, _b1; while (_next(_b0, _b1))
+                for (int32_t i = _b0; i < _b1; ++i) cur[i].store((uint32_t)indptr[i], std::memory_order_relaxed);
+            });
+            _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
+                int32_t _b0, _b1; while (_next(_b0, _b1))
+                for (int32_t ti = _b0; ti < _b1; ++ti) {
+                    int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+                    const uint8_t* aa = t_aa + ts; const uint8_t* s3 = t_3di + ts;
+                    for (int32_t pos = 0; pos < Lt; pos += st) {
+                        int32_t k = (tbl < 4)
+                            ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
+                            : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
+                        if (k >= 0 && indptr[k + 1] > indptr[k]) {
+                            uint32_t idx = cur[k].fetch_add(1u, std::memory_order_relaxed);
+                            pt[idx] = (uint32_t)ti; pp[idx] = (uint32_t)pos;
+                        }
+                    }
+                }
+            });
+            return indptr[n_keys];
+        }
         std::vector<std::atomic<int64_t>> cur((size_t)n_keys);
         for (int32_t i = 0; i < n_keys; ++i) cur[i].store(indptr[i], std::memory_order_relaxed);
         _parallax_parallel_chunks(n_targets, 256, [&](auto&& _next) {
-            int32_t _b0, _b1;
-            while (_next(_b0, _b1))
+            int32_t _b0, _b1; while (_next(_b0, _b1))
             for (int32_t ti = _b0; ti < _b1; ++ti) {
-                int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
-                int32_t Lt = (int32_t)(te - ts);
-                const uint8_t* aa = t_aa + ts;
-                const uint8_t* s3 = t_3di + ts;
+                int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+                const uint8_t* aa = t_aa + ts; const uint8_t* s3 = t_3di + ts;
                 for (int32_t pos = 0; pos < Lt; pos += st) {
                     int32_t k = (tbl < 4)
                         ? _seed_key_aa(aa, aa2m11, pos, Lt, 1, tbl, w_m11, n_m11_keys)
                         : _seed_key_3di(aa, s3, pos, Lt, 1, tbl, w_3di, n_3di_keys);
                     if (k >= 0 && indptr[k + 1] > indptr[k]) {
                         int64_t idx = cur[k].fetch_add(1, std::memory_order_relaxed);
-                        pt[idx] = (uint32_t)ti;
-                        pp[idx] = (uint32_t)pos;
+                        pt[idx] = (uint32_t)ti; pp[idx] = (uint32_t)pos;
                     }
                 }
             }
@@ -1376,6 +1434,77 @@ static inline double _mgf_root_newton_cpp(const double* pi_q, const float* t_pss
     return x;
 }
 
+static inline double _mgf_root_newton_rvq_cpp(
+    const double* pi_q, const float* t_pssm, const uint8_t* v_ta, const uint16_t* v_rc,
+    int32_t nv, const float* b62, const float* rvq_cb, double max_s
+) {
+    if (nv <= 84) return _mgf_root_newton_cpp(pi_q, t_pssm, nv);
+    double exp_s = 0.0;
+    for (int32_t j = 0; j < nv; ++j) {
+        const float* row = t_pssm + (size_t)j * 20;
+        double re = 0.0;
+        for (int a = 0; a < 20; ++a) re += pi_q[a] * (double)row[a];
+        exp_s += re;
+    }
+    exp_s /= (double)nv;
+    if (exp_s >= -1e-6) return 0.05;
+
+    double lo = 0.02, hi = 3.0, x = 0.90;
+    const double inv_nv = 1.0 / (double)nv;
+    double eb[400], ec0[320], ec1[320], ec2[320], ec3[320];
+    for (int it = 0; it < 20; ++it) {
+        double f = 0.0, df = 0.0;
+        if (x * max_s <= 25.0) {
+            for (int ta = 0; ta < 20; ++ta) {
+                const float* br = b62 + ta * 20;
+                double* er = eb + ta * 20;
+                for (int a = 0; a < 20; ++a) er[a] = pi_q[a] * std::exp(x * (double)br[a]);
+            }
+            for (int c = 0; c < 16; ++c) {
+                for (int a = 0; a < 20; ++a) {
+                    ec0[c * 20 + a] = std::exp(x * (double)rvq_cb[(c) * 20 + a]);
+                    ec1[c * 20 + a] = std::exp(x * (double)rvq_cb[(16 + c) * 20 + a]);
+                    ec2[c * 20 + a] = std::exp(x * (double)rvq_cb[(32 + c) * 20 + a]);
+                    ec3[c * 20 + a] = std::exp(x * (double)rvq_cb[(48 + c) * 20 + a]);
+                }
+            }
+            for (int32_t j = 0; j < nv; ++j) {
+                const double* ebr = eb + (int)v_ta[j] * 20;
+                uint16_t rc = v_rc[j];
+                const double* e0 = ec0 + (rc & 15) * 20;
+                const double* e1 = ec1 + ((rc >> 4) & 15) * 20;
+                const double* e2 = ec2 + ((rc >> 8) & 15) * 20;
+                const double* e3 = ec3 + ((rc >> 12) & 15) * 20;
+                const float* row = t_pssm + (size_t)j * 20;
+                for (int a = 0; a < 20; ++a) {
+                    double w = ebr[a] * e0[a] * e1[a] * e2[a] * e3[a];
+                    f += w;
+                    df += w * (double)row[a];
+                }
+            }
+        } else {
+            for (int32_t j = 0; j < nv; ++j) {
+                const float* row = t_pssm + (size_t)j * 20;
+                for (int a = 0; a < 20; ++a) {
+                    double s = (double)row[a];
+                    double v = x * s; if (v > 25.0) v = 25.0;
+                    double w = pi_q[a] * std::exp(v);
+                    f += w; df += w * s;
+                }
+            }
+        }
+        f = f * inv_nv - 1.0;
+        df *= inv_nv;
+        if (std::fabs(f) < 1e-7) return x;
+        if (f > 0.0) hi = x; else lo = x;
+        if (hi - lo < 1e-6) return 0.5 * (lo + hi);
+        double x_new = (std::fabs(df) > 1e-12) ? (x - f / df) : (0.5 * (lo + hi));
+        if (x_new <= lo || x_new >= hi) x = 0.5 * (lo + hi);
+        else x = x_new;
+    }
+    return x;
+}
+
 void solve_yu_altschul_batch_cpp(
     int32_t P,
     const int32_t* pair_q_idx, const int32_t* pair_t_idx,
@@ -1388,9 +1517,15 @@ void solve_yu_altschul_batch_cpp(
     if (P <= 0) return;
     double bg[20];
     for (int a = 0; a < 20; ++a) bg[a] = (double)aa_bg_f32[a];
+    double max_b = -1e9;
+    for (int i = 0; i < 400; ++i) max_b = std::max(max_b, (double)b62[i]);
+    double max_s = max_b;
+    for (int s = 0; s < 4; ++s) {
+        double mc = -1e9;
+        for (int i = 0; i < 320; ++i) mc = std::max(mc, (double)rvq_cb[(s * 16) * 20 + i]);
+        max_s += mc;
+    }
 
-    // Precompute unique target (lam_bg, avg_exp_at_bg[20]) ONCE per unique target!
-    // Exact MGF identity: (1/Lt) sum_j sum_a pi_q[a] exp(lam_bg * s_{j,a}) == sum_a pi_q[a] * avg_exp[a] -> O(20) check!
     std::vector<int32_t> uniq_t(pair_t_idx, pair_t_idx + P);
     std::sort(uniq_t.begin(), uniq_t.end());
     uniq_t.erase(std::unique(uniq_t.begin(), uniq_t.end()), uniq_t.end());
@@ -1398,20 +1533,23 @@ void solve_yu_altschul_batch_cpp(
     std::vector<double> u_lam_bg(U, 0.0);
     std::vector<double> u_avg_exp((size_t)U * 20, 0.0);
 
-    _parallax_parallel_chunks(U, 32, [&](auto&& _next) {
+    _parallax_parallel_chunks(U, 16, [&](auto&& _next) {
         std::vector<float> t_pssm;
+        std::vector<uint8_t> v_ta;
+        std::vector<uint16_t> v_rc;
+        double eb[400], ec0[320], ec1[320], ec2[320], ec3[320];
         int32_t _b0, _b1;
         while (_next(_b0, _b1))
         for (int32_t ui = _b0; ui < _b1; ++ui) {
             int32_t ti = uniq_t[ui];
-            int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
-            int32_t Lt = (int32_t)(te - ts);
+            int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
             if (Lt <= 0) continue;
-            if (t_pssm.size() < (size_t)Lt * 20) t_pssm.resize((size_t)Lt * 20);
+            if (t_pssm.size() < (size_t)Lt * 20) { t_pssm.resize((size_t)Lt * 20); v_ta.resize(Lt); v_rc.resize(Lt); }
             int32_t nv = 0;
             for (int32_t j = 0; j < Lt; ++j) {
                 int ta = t_aa_flat[ts + j]; if (ta >= 20) continue;
                 uint16_t rc = t_rvq_flat[ts + j];
+                v_ta[nv] = (uint8_t)ta; v_rc[nv] = rc;
                 const float* br = b62 + ta * 20;
                 const float* c0 = rvq_cb + (rc & 15) * 20;
                 const float* c1 = rvq_cb + (16 + ((rc >> 4) & 15)) * 20;
@@ -1422,17 +1560,35 @@ void solve_yu_altschul_batch_cpp(
                 ++nv;
             }
             if (nv <= 0) continue;
-            double lb = _mgf_root_newton_cpp(bg, t_pssm.data(), nv);
+            double lb = _mgf_root_newton_rvq_cpp(bg, t_pssm.data(), v_ta.data(), v_rc.data(), nv, b62, rvq_cb, max_s);
             u_lam_bg[ui] = lb;
             if (lb > 1e-6) {
                 double* ae = u_avg_exp.data() + (size_t)ui * 20;
                 const double inv_Lt = 1.0 / (double)nv;
-                for (int32_t j = 0; j < nv; ++j) {
-                    const float* row = t_pssm.data() + (size_t)j * 20;
-                    for (int a = 0; a < 20; ++a) {
-                        double v = lb * (double)row[a];
-                        if (v > 25.0) v = 25.0;
-                        ae[a] += std::exp(v);
+                if (nv > 84 && lb * max_s <= 25.0) {
+                    for (int i = 0; i < 400; ++i) eb[i] = std::exp(lb * (double)b62[i]);
+                    for (int i = 0; i < 320; ++i) {
+                        ec0[i] = std::exp(lb * (double)rvq_cb[i]);
+                        ec1[i] = std::exp(lb * (double)rvq_cb[320 + i]);
+                        ec2[i] = std::exp(lb * (double)rvq_cb[640 + i]);
+                        ec3[i] = std::exp(lb * (double)rvq_cb[960 + i]);
+                    }
+                    for (int32_t j = 0; j < nv; ++j) {
+                        const double* ebr = eb + (int)v_ta[j] * 20;
+                        uint16_t rc = v_rc[j];
+                        const double* e0 = ec0 + (rc & 15) * 20;
+                        const double* e1 = ec1 + ((rc >> 4) & 15) * 20;
+                        const double* e2 = ec2 + ((rc >> 8) & 15) * 20;
+                        const double* e3 = ec3 + ((rc >> 12) & 15) * 20;
+                        for (int a = 0; a < 20; ++a) ae[a] += ebr[a] * e0[a] * e1[a] * e2[a] * e3[a];
+                    }
+                } else {
+                    for (int32_t j = 0; j < nv; ++j) {
+                        const float* row = t_pssm.data() + (size_t)j * 20;
+                        for (int a = 0; a < 20; ++a) {
+                            double v = lb * (double)row[a]; if (v > 25.0) v = 25.0;
+                            ae[a] += std::exp(v);
+                        }
                     }
                 }
                 for (int a = 0; a < 20; ++a) ae[a] *= inv_Lt;
@@ -1440,48 +1596,66 @@ void solve_yu_altschul_batch_cpp(
         }
     });
 
+    struct QKey {
+        int32_t si, off, len;
+        bool operator<(const QKey& o) const {
+            if (si != o.si) return si < o.si;
+            if (off != o.off) return off < o.off;
+            return len < o.len;
+        }
+        bool operator==(const QKey& o) const { return si == o.si && off == o.off && len == o.len; }
+    };
+    std::vector<QKey> uniq_q(P);
+    for (int32_t k = 0; k < P; ++k) uniq_q[k] = {pair_q_idx[k], pair_q_off[k], pair_q_len[k]};
+    std::sort(uniq_q.begin(), uniq_q.end());
+    uniq_q.erase(std::unique(uniq_q.begin(), uniq_q.end()), uniq_q.end());
+    int32_t Uq = (int32_t)uniq_q.size();
+    std::vector<double> u_piq((size_t)Uq * 20, 0.0);
+    std::vector<uint8_t> u_qok(Uq, 0);
+    _parallax_parallel_chunks(Uq, 64, [&](auto&& _next) {
+        int32_t _b0, _b1; while (_next(_b0, _b1))
+        for (int32_t uqi = _b0; uqi < _b1; ++uqi) {
+            int32_t Lq = uniq_q[uqi].len;
+            if (Lq <= 0) continue;
+            const uint8_t* qa = q_aa_flat + q_offsets[uniq_q[uqi].si] + uniq_q[uqi].off;
+            double q_cnt[20] = {0.0}, q_n = 0.0;
+            for (int32_t ii = 0; ii < Lq; ++ii) { int a = qa[ii]; if (a < 20) { q_cnt[a] += 1.0; q_n += 1.0; } }
+            if (q_n <= 0.0) continue;
+            double l_eff = is_protein ? q_n : (q_n / 3.0);
+            double sq = std::sqrt(std::max(1.0, l_eff)), beta = sq / (l_eff + sq), omb = 1.0 - beta;
+            double* dst = u_piq.data() + (size_t)uqi * 20;
+            for (int a = 0; a < 20; ++a) dst[a] = omb * (q_cnt[a] / q_n) + beta * bg[a];
+            u_qok[uqi] = 1;
+        }
+    });
+
     _parallax_parallel_chunks(P, 64, [&](auto&& _next) {
         std::vector<float> t_pssm;
+        std::vector<uint8_t> v_ta;
+        std::vector<uint16_t> v_rc;
         int32_t _b0, _b1;
         while (_next(_b0, _b1))
         for (int32_t k = _b0; k < _b1; ++k) {
-            int32_t si = pair_q_idx[k], ti = pair_t_idx[k];
-            int64_t qs = q_offsets[si] + pair_q_off[k];
-            int32_t Lq = pair_q_len[k];
-            int64_t ts = t_offsets[ti], te = t_offsets[ti + 1];
-            int32_t Lt = (int32_t)(te - ts);
-            if (Lq <= 0 || Lt <= 0) { out[k] = lam0; continue; }
-
-            double q_cnt[20] = {0.0};
-            double q_n = 0.0;
-            const uint8_t* qa = q_aa_flat + qs;
-            for (int32_t ii = 0; ii < Lq; ++ii) {
-                int a = qa[ii];
-                if (a < 20) { q_cnt[a] += 1.0; q_n += 1.0; }
-            }
-            if (q_n <= 0.0) { out[k] = lam0; continue; }
-
-            double l_eff = is_protein ? q_n : (q_n / 3.0);
-            double sq = std::sqrt(std::max(1.0, l_eff));
-            double beta = sq / (l_eff + sq);
-            double omb = 1.0 - beta;
-            double pi_q[20];
-            for (int a = 0; a < 20; ++a) pi_q[a] = omb * (q_cnt[a] / q_n) + beta * bg[a];
-
-            // O(log U) lookup + O(20) exact convexity short-circuit (zero PSSM decode when M_qt(lam_bg) <= 1.0!)
+            QKey qk{pair_q_idx[k], pair_q_off[k], pair_q_len[k]};
+            int32_t uqi = (int32_t)(std::lower_bound(uniq_q.begin(), uniq_q.end(), qk) - uniq_q.begin());
+            int32_t ti = pair_t_idx[k];
+            int64_t ts = t_offsets[ti]; int32_t Lt = (int32_t)(t_offsets[ti + 1] - ts);
+            if (!u_qok[uqi] || Lt <= 0) { out[k] = lam0; continue; }
             int32_t ui = (int32_t)(std::lower_bound(uniq_t.begin(), uniq_t.end(), ti) - uniq_t.begin());
             double lam_bg = u_lam_bg[ui];
             if (lam_bg <= 1e-6) { out[k] = lam0; continue; }
+            const double* pi_q = u_piq.data() + (size_t)uqi * 20;
             const double* ae = u_avg_exp.data() + (size_t)ui * 20;
             double mgf_at_bg = 0.0;
             for (int a = 0; a < 20; ++a) mgf_at_bg += pi_q[a] * ae[a];
             if (mgf_at_bg <= 1.0) { out[k] = lam0; continue; }
 
-            if (t_pssm.size() < (size_t)Lt * 20) t_pssm.resize((size_t)Lt * 20);
+            if (t_pssm.size() < (size_t)Lt * 20) { t_pssm.resize((size_t)Lt * 20); v_ta.resize(Lt); v_rc.resize(Lt); }
             int32_t nv = 0;
             for (int32_t j = 0; j < Lt; ++j) {
                 int ta = t_aa_flat[ts + j]; if (ta >= 20) continue;
                 uint16_t rc = t_rvq_flat[ts + j];
+                v_ta[nv] = (uint8_t)ta; v_rc[nv] = rc;
                 const float* br = b62 + ta * 20;
                 const float* c0 = rvq_cb + (rc & 15) * 20;
                 const float* c1 = rvq_cb + (16 + ((rc >> 4) & 15)) * 20;
@@ -1492,7 +1666,7 @@ void solve_yu_altschul_batch_cpp(
                 ++nv;
             }
             if (nv <= 0) { out[k] = lam0; continue; }
-            double lam_qt = _mgf_root_newton_cpp(pi_q, t_pssm.data(), nv);
+            double lam_qt = _mgf_root_newton_rvq_cpp(pi_q, t_pssm.data(), v_ta.data(), v_rc.data(), nv, b62, rvq_cb, max_s);
             double ratio = lam_qt / lam_bg;
             if (ratio < 0.05) ratio = 0.05;
             if (ratio > 1.0) ratio = 1.0;

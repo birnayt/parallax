@@ -23,7 +23,7 @@ import torch
 
 from .tables import (
     AA_ALPHABET, AA_BG_PROBS, BLOSUM62_NATS, MAT3DI_NATS,
-    CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_STOP_PEN,
+    CALIBRATED_W_3DI_MAX, CALIBRATED_GO, CALIBRATED_GE, CALIBRATED_GO_J, CALIBRATED_GE_J, CALIBRATED_STOP_PEN,
     STOP_IDX, dna_to_2strand_codons, protein_to_aa_idx,
 )
 from .prefilter import AA_TO_M11, prefilter_unified_fast, prefilter_unified_cuda
@@ -33,7 +33,7 @@ from .dp import (
     fsw3_traceback_batch_fast, fsw3_traceback_batch_cuda, _CUDA_LIB,
 )
 from .evalue import (
-    edge_corrected_area, compute_tau_pairs_cpu,
+    edge_corrected_area, pair_edge_corrected_area, compute_pair_areas_batch_numba, compute_tau_batch_cpu,
     solve_yu_altschul_batch_fast, solve_joint_product_mgf_ya_fast,
     score_survivors_batch_numba,
 )
@@ -46,8 +46,8 @@ from .engine import (
 
 
 def _blastp_chunk_against_block(
-    q_names, q_aa_lens, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_zero, q_bias,
-    q_pooled, areas_e, areas_j,
+    q_names, q_aa_lens, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
+    q_pooled,
     blk: ParallaxBlock, idx: ParallaxIndex, models: ParallaxModels,
     evalue: float, max_target_seqs: int,
     use_joint_channel: bool, use_dense_prefilter: bool,
@@ -75,10 +75,11 @@ def _blastp_chunk_against_block(
     k_init = SPARSE_TOP_K
     k_cap = min(blk.n_targets, max(SPARSE_TOP_K, max_target_seqs))
 
+    q_gpu_pref = {**q_gpu, "q_alpha": q_gpu["q_alpha_pref"]} if (q_gpu is not None and "q_alpha_pref" in q_gpu) else q_gpu
     def _run_pref(wq_i, wq_o, wq_l, top_k):
         if csr_gpu is not None:
             return prefilter_unified_cuda(
-                wq_i, wq_o, wq_l, q_gpu, t_gpu, csr_gpu,
+                wq_i, wq_o, wq_l, q_gpu_pref, t_gpu, csr_gpu,
                 models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                 blk.n_targets, top_k, csr["max_df"], MIN_UNGAPPED_SCORE,
                 True, use_joint_channel,
@@ -86,7 +87,7 @@ def _blastp_chunk_against_block(
             )
         return prefilter_unified_fast(
             wq_i, wq_o, wq_l, s_offsets, q_aa_flat, q_3di_flat,
-            q_alpha_joint if use_joint_channel else q_alpha_zero, q_bias,
+            q_alpha_pref if use_joint_channel else q_alpha_zero, q_bias,
             ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_bias"],
             BLOSUM62_NATS, MAT3DI_NATS, AA_TO_M11,
             csr["m6_ind"], csr["m6_t"], csr["m6_p"],
@@ -146,31 +147,38 @@ def _blastp_chunk_against_block(
                 pq, pt, po, pl, q_gpu, t_gpu, models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
                 CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, rev_t, use_joint_channel,
                 q_stride=1, cpu_arrays=cpu_arrs,
+                go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0,
             )
         return fsw3_dual_score_batch_cpu(
             pq, pt, po, pl, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_bias,
             ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
             models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
             CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, rev_t, use_joint_channel, q_stride=1,
-            q_3di_prof_flat=q_3di_prof,
+            q_3di_prof_flat=q_3di_prof, go_j=CALIBRATED_GO_J, ge_j=CALIBRATED_GE_J, fs_j=500.0,
         )
 
     sc_evo, sc_jnt = _score_p(pair_q, pair_t, pair_off, pair_len, False)
     t_accum["n_dp_pairs"] += len(pair_q)
 
+    q_tau = compute_tau_batch_cpu(s_offsets, q_aa_flat, True)
     cal_e, cal_j = models.cal_evo_blastp, models.cal_joint_blastp
     bonf = 2.0 if use_joint_channel else 1.0
     if k_cap > k_init and W > 0:
         sat_w = np.nonzero(cand_t[:, k_init - 1] >= 0)[0]
         if len(sat_w) > 0:
-            lt = cand_t[sat_w, k_init - 1]; lq = win_q_idx[sat_w]
-            lo = np.zeros(len(lq), dtype=np.int32); ll = q_aa_lens[lq].astype(np.int32)
-            lse, lsj = _score_p(lq, lt, lo, ll, False)
-            ltau = compute_tau_pairs_cpu(lq, lo, ll, s_offsets, q_aa_flat, True)
+            lt = cand_t[sat_w, k_init - 1].astype(np.int32); lq = win_q_idx[sat_w].astype(np.int32)
+            pk_dt = np.dtype([("q", np.int32), ("t", np.int32)])
+            all_k = np.empty(len(pair_q), dtype=pk_dt); all_k["q"] = pair_q; all_k["t"] = pair_t
+            qry_k = np.empty(len(sat_w), dtype=pk_dt); qry_k["q"] = lq; qry_k["t"] = lt
+            l_pos = np.searchsorted(all_k, qry_k)
+            lse = sc_evo[l_pos]; lsj = sc_jnt[l_pos]
+            ltau = q_tau[lq]
             linv = 1.0 / np.sqrt(np.maximum(1.0, ltau))
-            lev = bonf * cal_e.K0 * areas_e[lq] * np.exp(-np.minimum(700.0, (cal_e.lam0 * linv) * lse))
+            lae = compute_pair_areas_batch_numba(lq, lt, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True)
+            lev = bonf * cal_e.K0 * lae * np.exp(-np.minimum(700.0, (cal_e.lam0 * linv) * lse))
             if use_joint_channel:
-                lev = np.minimum(lev, bonf * cal_j.K0 * areas_j[lq] * np.exp(-np.minimum(700.0, (cal_j.lam0 * linv) * lsj)))
+                laj = compute_pair_areas_batch_numba(lq, lt, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True)
+                lev = np.minimum(lev, bonf * cal_j.K0 * laj * np.exp(-np.minimum(700.0, (cal_j.lam0 * linv) * lsj)))
             need_ext = sat_w[lev <= min(evalue, 1e-3)]
             if len(need_ext) > 0:
                 ext_t, _ = _run_pref(win_q_idx[need_ext], win_q_off[need_ext], win_q_len[need_ext], k_cap)
@@ -193,13 +201,16 @@ def _blastp_chunk_against_block(
     t_accum["t_align_s"] += time.perf_counter() - t2
 
     t3 = time.perf_counter()
-    tau_per_pair = compute_tau_pairs_cpu(pair_q, pair_off, pair_len, s_offsets, q_aa_flat, True)
+    tau_per_pair = q_tau[pair_q]
     inv_sq_tau = 1.0 / np.sqrt(np.maximum(1.0, tau_per_pair))
-    ev_nm_e = bonf * cal_e.K0 * areas_e[pair_q] * np.exp(-np.minimum(700.0, (cal_e.lam0 * inv_sq_tau) * sc_evo))
+    p_areas_e = compute_pair_areas_batch_numba(pair_q, pair_t, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True)
+    ev_nm_e = bonf * cal_e.K0 * p_areas_e * np.exp(-np.minimum(700.0, (cal_e.lam0 * inv_sq_tau) * sc_evo))
     if use_joint_channel:
-        ev_nm_j = bonf * cal_j.K0 * areas_j[pair_q] * np.exp(-np.minimum(700.0, (cal_j.lam0 * inv_sq_tau) * sc_jnt))
+        p_areas_j = compute_pair_areas_batch_numba(pair_q, pair_t, q_aa_lens, ha["t_offsets"], float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True)
+        ev_nm_j = bonf * cal_j.K0 * p_areas_j * np.exp(-np.minimum(700.0, (cal_j.lam0 * inv_sq_tau) * sc_jnt))
         ev_nm = np.minimum(ev_nm_e, ev_nm_j)
     else:
+        p_areas_j = p_areas_e
         ev_nm_j = None
         ev_nm = ev_nm_e
     nom_idx = np.nonzero(ev_nm <= evalue)[0].astype(np.int64)
@@ -229,9 +240,9 @@ def _blastp_chunk_against_block(
         else:
             lam_3d_ratio = np.ones(len(nom_idx), dtype=np.float32)
         s_inv = inv_sq_tau[nom_idx]
-        ev_l2_e = bonf * cal_e.K0 * areas_e[s_pq] * np.exp(-np.minimum(700.0, np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64)))
+        ev_l2_e = bonf * cal_e.K0 * p_areas_e[nom_idx] * np.exp(-np.minimum(700.0, np.float64(cal_e.lam0) * np.minimum(s_inv, lam_ya_ratio.astype(np.float64)) * sc_evo[nom_idx].astype(np.float64)))
         if use_joint_channel:
-            ev_l2_j = bonf * cal_j.K0 * areas_j[s_pq] * np.exp(-np.minimum(700.0, np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64)))
+            ev_l2_j = bonf * cal_j.K0 * p_areas_j[nom_idx] * np.exp(-np.minimum(700.0, np.float64(cal_j.lam0) * np.minimum(s_inv, np.minimum(lam_ya_ratio, lam_3d_ratio).astype(np.float64)) * sc_jnt[nom_idx].astype(np.float64)))
             l2_keep = np.nonzero(np.minimum(ev_l2_e, ev_l2_j) <= evalue)[0]
         else:
             l2_keep = np.nonzero(ev_l2_e <= evalue)[0]
@@ -254,7 +265,7 @@ def _blastp_chunk_against_block(
     ev_arr, bits_arr, chj_arr = score_survivors_batch_numba(
         nom_idx, pair_q, pair_t, pair_len, ha["t_offsets"],
         sc_evo, sc_jnt, rev_evo_s, rev_jnt_s, tau_per_pair,
-        lam_ya_ratio, lam_3d_ratio, areas_e, areas_j,
+        lam_ya_ratio, lam_3d_ratio, p_areas_e, p_areas_j,
         cal_e.lam0, cal_e.K0, cal_e.h_entropy, cal_e.lam_rev, cal_e.K_rev,
         cal_j.lam0, cal_j.K0, cal_j.h_entropy, cal_j.lam_rev, cal_j.K_rev,
         use_joint_channel, True,
@@ -285,11 +296,12 @@ def _blastp_chunk_against_block(
             m = f_chj if is_j else (~f_chj)
             if not m.any():
                 continue
+            tb_go, tb_ge = (CALIBRATED_GO_J, CALIBRATED_GE_J) if is_j else (CALIBRATED_GO, CALIBRATED_GE)
             if use_gpu_blk and _CUDA_LIB is not None and hasattr(_CUDA_LIB, "parallax_cuda_fsw3_traceback"):
                 tb_all[m] = fsw3_traceback_batch_cuda(
                     fpq[m], fpt[m], fpo[m], fpl[m], q_gpu, t_gpu, ha["t_offsets"],
                     models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                    CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, is_j, q_stride=1,
+                    tb_go, tb_ge, 500.0, -500.0, is_j, q_stride=1,
                 )
             else:
                 qa_use = q_alpha_joint if is_j else q_alpha_zero
@@ -297,7 +309,7 @@ def _blastp_chunk_against_block(
                     fpq[m], fpt[m], fpo[m], fpl[m], s_offsets, q_aa_flat, q_3di_flat, qa_use, q_bias,
                     ha["t_offsets"], ha["t_aa"], ha["t_3di"], ha["t_rvq"], ha["t_bias"],
                     models.rvq_cb, BLOSUM62_NATS, MAT3DI_NATS,
-                    CALIBRATED_GO, CALIBRATED_GE, 500.0, -500.0, q_stride=1,
+                    tb_go, tb_ge, 500.0, -500.0, q_stride=1,
                     q_3di_prof_flat=q_3di_prof,
                 )
         for idx_r, (qi, loc_ti, ev, bits, k, ch_j) in enumerate(fin_meta):
@@ -335,7 +347,7 @@ def blastp(
     outfmt: str | list[str] | tuple[str, ...] | None = None,
     chunk_aa: int = DEFAULT_CHUNK_NT // 3,
     use_joint_channel: bool = True,
-    use_dense_prefilter: bool = False,
+    use_dense_prefilter: bool = True,
     use_layer2_comp: bool = True,
     use_layer3_rev: bool = True,
     return_hits: bool = True,
@@ -373,11 +385,11 @@ def blastp(
             te0 = time.perf_counter()
             want_pool = bool(use_dense_prefilter and use_joint_channel)
             if use_joint_channel:
-                s3_t1, _, _, _, q_pooled, prof_l = models.runner.encode_aa_list(
-                    aa_list, need_pssm=False, need_pooled=want_pool, need_3di_prof=True,
+                s3_t1, _, cf_l, _, q_pooled, prof_l = models.runner.encode_aa_list(
+                    aa_list, need_pssm=False, need_pooled=want_pool, need_3di_prof=True, need_top2_conf=True,
                 )
             else:
-                s3_t1, _, _, _, q_pooled = models.runner.encode_aa_list(aa_list, need_pssm=False, need_pooled=want_pool)
+                s3_t1, _, cf_l, _, q_pooled = models.runner.encode_aa_list(aa_list, need_pssm=False, need_pooled=want_pool, need_top2_conf=False)
                 prof_l = None
             s_offsets = np.zeros(Nq + 1, dtype=np.int64)
             if Nq > 0:
@@ -389,12 +401,15 @@ def blastp(
                 np.full(len(q_aa_flat), CALIBRATED_W_3DI_MAX, dtype=np.float32)
                 if use_joint_channel else np.zeros(len(q_aa_flat), dtype=np.float32)
             )
+            q_conf_flat = np.concatenate(cf_l) if (use_joint_channel and Nq and len(q_aa_flat) > 0) else np.zeros(len(q_aa_flat), dtype=np.float32)
+            q_alpha_pref = (
+                (CALIBRATED_W_3DI_MAX * np.sqrt(np.clip(q_conf_flat, 0.0, 1.0))).astype(np.float32)
+                if use_joint_channel else np.zeros(len(q_aa_flat), dtype=np.float32)
+            )
             q_alpha_zero = np.zeros_like(q_alpha_joint)
             q_bias = compute_3di_comp_bias_cpu(s_offsets, q_aa_flat, q_3di_flat, MAT3DI_NATS, 20, 0.95, 1)
             t_accum["t_encode_s"] += time.perf_counter() - te0
 
-            areas_e = np.array([edge_corrected_area(float(L), float(idx.total_aa), idx.n_targets, cal_e.K0, cal_e.h_entropy, True) for L in q_aa_lens], dtype=np.float64)
-            areas_j = np.array([edge_corrected_area(float(L), float(idx.total_aa), idx.n_targets, cal_j.K0, cal_j.h_entropy, True) for L in q_aa_lens], dtype=np.float64)
 
             q_gpu = None
             if use_gpu and len(q_aa_flat) > 0:
@@ -404,6 +419,7 @@ def blastp(
                     "q_aa": torch.from_numpy(q_aa_flat).to(dev),
                     "q_3di": torch.from_numpy(q_3di_flat).to(dev),
                     "q_alpha": torch.from_numpy(q_alpha_joint).to(dev),
+                    "q_alpha_pref": torch.from_numpy(q_alpha_pref).to(dev),
                     "q_bias": torch.from_numpy(q_bias).to(dev),
                 }
                 if q_3di_prof is not None:
@@ -413,8 +429,8 @@ def blastp(
             multi_block = len(idx.blocks) > 1
             for blk in idx.blocks:
                 bh = _blastp_chunk_against_block(
-                    q_names, q_aa_lens, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_zero, q_bias,
-                    q_pooled, areas_e, areas_j, blk, idx, models, evalue, max_target_seqs,
+                    q_names, q_aa_lens, s_offsets, q_aa_flat, q_3di_flat, q_alpha_joint, q_alpha_pref, q_alpha_zero, q_bias,
+                    q_pooled, blk, idx, models, evalue, max_target_seqs,
                     use_joint_channel, use_dense_prefilter, use_layer2_comp, use_layer3_rev, q_gpu, use_gpu, t_accum,
                     q_3di_prof=q_3di_prof,
                 )
@@ -513,14 +529,18 @@ def tblastn(
 
     def _run_with_qidx(q_idx: ParallaxIndex):
         cal_e = models.cal_evo
-        # Exact Altschul-Gish search-space correction (replaces linear rescale & 1e6 inner cap!)
-        # Compute maximum ratio between forward tblastn area and inner blastx area across query proteins
-        max_s_len = float(max(s_len_map.values(), default=1000))
-        a_bx_max = edge_corrected_area(max_s_len, float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+        # Per-target Bonferroni search-space correction matching search()'s pair_edge_corrected_area
+        s_vals = list(s_len_map.values()) or [1000]
+        q_vals = list(q_len_map.values()) or [100]
+        s_ext = {float(min(s_vals)), float(max(s_vals))}
+        q_ext = {float(min(q_vals)), float(max(q_vals))}
         max_ratio = 1.0
-        for ql in q_len_map.values():
-            a_tn = edge_corrected_area(float(ql), float(n_subj_nt) * (2.0 / 3.0), n_subj_seqs, cal_e.K0, cal_e.h_entropy, True)
-            max_ratio = max(max_ratio, a_bx_max / max(1.0, a_tn))
+        for cal_c in (models.cal_evo, models.cal_joint):
+            for sl_v in s_ext:
+                for ql_v in q_ext:
+                    a_bx_c = pair_edge_corrected_area(sl_v, ql_v, float(q_idx.total_aa), q_idx.n_targets, cal_c.K0, cal_c.h_entropy, False)
+                    a_tn_c = pair_edge_corrected_area(ql_v, sl_v * (2.0 / 3.0), float(n_subj_nt) * (2.0 / 3.0), n_subj_seqs, cal_c.K0, cal_c.h_entropy, True)
+                    max_ratio = max(max_ratio, a_bx_c / max(1.0, a_tn_c))
         inner_ev = min(1e9, evalue * max(1.1, max_ratio * 1.2))
         inner_max_t = max(max_target_seqs, min(q_idx.n_targets, 5000))
         raw_lines = search(
@@ -534,8 +554,8 @@ def tblastn(
             s_id, q_id = c[0], c[1]
             ev_raw = float(c[10]); bits = float(c[11])
             ql = q_len_map.get(q_id, 100); sl = s_len_map.get(s_id, 1000)
-            a_tn = edge_corrected_area(float(ql), float(n_subj_nt) * (2.0 / 3.0), n_subj_seqs, cal_e.K0, cal_e.h_entropy, True)
-            a_bx = edge_corrected_area(float(sl), float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+            a_tn = pair_edge_corrected_area(float(ql), float(sl) * (2.0 / 3.0), float(n_subj_nt) * (2.0 / 3.0), n_subj_seqs, cal_e.K0, cal_e.h_entropy, True)
+            a_bx = pair_edge_corrected_area(float(sl), float(ql), float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
             ev_adj = ev_raw * (a_tn / max(1.0, a_bx))
             if ev_adj <= evalue:
                 qs_1b, qe_1b = int(c[8]), int(c[9])
@@ -640,6 +660,7 @@ def tblastx(
                 (sdb_p / "tblastx_meta.json").write_text(json.dumps({"genetic_code": int(genetic_code), "n_frames": len(s6f)}))
 
         q_faa = tmp / "query_6f.faa"
+        q_frame_len = {fid: len(seq) for fid, seq in q6f}
         with open(q_faa, "w") as fw:
             for fid, seq in q6f:
                 fw.write(f">{fid}\n{seq}\n")
@@ -653,11 +674,18 @@ def tblastx(
         )
         # Direction 2: subject DNA -> query 6-frame index (bridges subject frameshifts)
         cal_e = models.cal_evo
-        min_q_nt = float(min(q_len_map.values(), default=100))
-        max_s_nt = float(max(s_len_map.values(), default=1000))
-        a_d1_min = edge_corrected_area(min_q_nt, float(s_idx.total_aa), s_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-        a_d2_max = edge_corrected_area(max_s_nt, float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-        rev_inner_ev = min(1e9, evalue * max(1.1, (a_d2_max / max(1.0, a_d1_min)) * 1.2))
+        q_vals = list(q_len_map.values()) or [100]
+        s_vals = list(s_len_map.values()) or [1000]
+        q_ext = {float(min(q_vals)), float(max(q_vals))}
+        s_ext = {float(min(s_vals)), float(max(s_vals))}
+        max_rev_ratio = 1.0
+        for cal_c in (models.cal_evo, models.cal_joint):
+            for ql_v in q_ext:
+                for sl_v in s_ext:
+                    a_d1_c = pair_edge_corrected_area(ql_v, max(1.0, sl_v / 3.0), float(s_idx.total_aa), s_idx.n_targets, cal_c.K0, cal_c.h_entropy, False)
+                    a_d2_c = pair_edge_corrected_area(sl_v, max(1.0, ql_v / 3.0), float(q_idx.total_aa), q_idx.n_targets, cal_c.K0, cal_c.h_entropy, False)
+                    max_rev_ratio = max(max_rev_ratio, a_d2_c / max(1.0, a_d1_c))
+        rev_inner_ev = min(1e9, evalue * max(1.1, max_rev_ratio * 1.2))
         d2_lines = search(
             subject_nuc_fasta, q_idx, models=models, evalue=rev_inner_ev,
             max_target_seqs=max(max_target_seqs * 6, min(q_idx.n_targets, 5000)),
@@ -692,8 +720,9 @@ def tblastx(
         qs_1b, qe_1b = _frame_aa_to_nuc_coords(int(c[8]), int(c[9]), L_q_nt, strand, ph)
         ss_1b, se_1b = int(c[6]), int(c[7])
         ql = q_len_map.get(q_id, 100); sl = s_len_map.get(s_id, 100)
-        a_fwd = edge_corrected_area(float(ql), float(s_idx.total_aa), s_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
-        a_rev = edge_corrected_area(float(sl), float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+        qf_aa = float(max(1, q_frame_len.get(fid, ql // 3)))
+        a_fwd = pair_edge_corrected_area(float(ql), float(max(1, sl // 3)), float(s_idx.total_aa), s_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
+        a_rev = pair_edge_corrected_area(float(sl), qf_aa, float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
         ev_adj = float(c[10]) * (a_fwd / max(1.0, a_rev))
         if ev_adj <= evalue:
             per_q.setdefault(q_id, {}).setdefault(s_id, []).append({

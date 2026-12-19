@@ -130,6 +130,52 @@ def edge_corrected_area(
 
 
 @njit(cache=True)
+def pair_edge_corrected_area(
+    q_len: float, t_aa_len: float, db_total_aa: float, db_n_targets: int,
+    K0: float, h_entropy: float, is_protein: bool = False,
+) -> float:
+    """Per-target Bonferroni edge-corrected area N_db * L_eff(Q) * L_eff(T_i).
+
+    Matches `edge_corrected_area` identically when `t_aa_len == db_total_aa / db_n_targets`
+    and preserves exact expected false-positive count `sum_i P(E_i <= alpha) = alpha` while
+    preventing long random targets from outranking shorter true homologs.
+    """
+    n_t = max(1, db_n_targets)
+    N_db = max(1.0, db_total_aa)
+    L_frame = max(1.0, q_len if is_protein else (q_len / 3.0))
+    n_strands = 1.0 if is_protein else 2.0
+    raw_prod = max(1.0, K0 * (n_strands * L_frame) * N_db)
+    l_hsp = max(0.0, math.log(raw_prod) / max(1e-6, h_entropy))
+    L_eff = n_strands * _smooth_eff_len(L_frame, l_hsp)
+    return L_eff * float(n_t) * _smooth_eff_len(max(1.0, t_aa_len), l_hsp)
+
+
+@njit(parallel=True, cache=True)
+def compute_pair_areas_batch_numba(
+    pair_q: np.ndarray, pair_t: np.ndarray, q_lens: np.ndarray, t_offsets: np.ndarray,
+    db_total_aa: float, db_n_targets: int, K0: float, h_entropy: float, is_protein: bool = False,
+) -> np.ndarray:
+    """Vectorized per-pair Bonferroni edge-corrected search-space area for `pair_q[k], pair_t[k]`."""
+    P = pair_q.shape[0]
+    out = np.empty(P, dtype=np.float64)
+    n_t = max(1, db_n_targets)
+    N_db = max(1.0, db_total_aa)
+    n_strands = 1.0 if is_protein else 2.0
+    inv_h = 1.0 / max(1e-6, h_entropy)
+    for k in prange(P):
+        si = int(pair_q[k])
+        qi = si if is_protein else (si >> 1)
+        ti = int(pair_t[k])
+        ql = float(q_lens[qi])
+        tl = float(t_offsets[ti + 1] - t_offsets[ti])
+        L_frame = max(1.0, ql if is_protein else (ql / 3.0))
+        raw_prod = max(1.0, K0 * (n_strands * L_frame) * N_db)
+        l_hsp = max(0.0, math.log(raw_prod) * inv_h)
+        out[k] = (n_strands * _smooth_eff_len(L_frame, l_hsp)) * float(n_t) * _smooth_eff_len(max(1.0, tl), l_hsp)
+    return out
+
+
+@njit(cache=True)
 def compute_query_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
     """Continuous Bartlett repeat-excess variance factor tau_LR(Q) >= 1.0.
     Uses Dirichlet-shrunk Shannon entropy (continuous for all lengths) and smooth quadratic
@@ -156,7 +202,7 @@ def compute_query_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
             p = (cnt[a] + 0.5) / denom
             H -= p * math.log(p)
         ent_excess = max(0.0, (2.05 - H) * 2.5)
-        rep_excess = 0.0
+        acc_q = 0.0
         eff_lag = min(max_lag, n // 2)
         for lag in range(1, eff_lag + 1):
             w = 1.0 - float(lag) / float(max_lag + 1)
@@ -167,10 +213,13 @@ def compute_query_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
                     pairs += 1.0
                     if a1 == a2: matches += 1.0
             if pairs >= 2.0:
-                # Dirichlet-shrunk lag-match probability -> smooth quadratic excess above p_iid!
+                # Variance-debiased Dirichlet-shrunk lag-match excess (removes O(1/n) binomial bias)
                 p_match = (matches + 2.0 * p_iid) / (pairs + 2.0)
-                ex = max(0.0, (p_match - p_iid) * inv_one_minus_p)
-                rep_excess += w * 14.0 * (ex * ex)
+                d = p_match - p_iid
+                s_fac = pairs / (pairs + 2.0)
+                v_null = (s_fac * s_fac) * p_iid * (1.0 - p_iid) / pairs
+                acc_q += w * ((d * d if d > 0.0 else 0.0) - 0.5 * v_null)
+        rep_excess = max(0.0, acc_q) * 14.0 * (inv_one_minus_p * inv_one_minus_p)
         tau = 1.0 + ent_excess + rep_excess
         if tau > max_tau: max_tau = tau
     return max_tau
@@ -195,7 +244,7 @@ def compute_protein_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
         p = (cnt[a] + 0.5) / denom
         H -= p * math.log(p)
     ent_excess = max(0.0, (2.05 - H) * 2.5)
-    rep_excess = 0.0
+    acc_q = 0.0
     eff_lag = min(max_lag, n // 2)
     for lag in range(1, eff_lag + 1):
         w = 1.0 - float(lag) / float(max_lag + 1)
@@ -207,8 +256,11 @@ def compute_protein_bartlett_tau(q_aa: np.ndarray, max_lag: int = 8) -> float:
                 if a1 == a2: matches += 1.0
         if pairs >= 2.0:
             p_match = (matches + 2.0 * p_iid) / (pairs + 2.0)
-            ex = max(0.0, (p_match - p_iid) * inv_one_minus_p)
-            rep_excess += w * 14.0 * (ex * ex)
+            d = p_match - p_iid
+            s_fac = pairs / (pairs + 2.0)
+            v_null = (s_fac * s_fac) * p_iid * (1.0 - p_iid) / pairs
+            acc_q += w * ((d * d if d > 0.0 else 0.0) - 0.5 * v_null)
+    rep_excess = max(0.0, acc_q) * 14.0 * (inv_one_minus_p * inv_one_minus_p)
     return 1.0 + ent_excess + rep_excess
 
 
@@ -434,6 +486,25 @@ def solve_joint_product_mgf_ya_batch(
         out[k] = min(1.0, max(0.30, lam_qt / max(0.05, lam_bg_al)))
     return out
 
+
+@njit(parallel=True, cache=True)
+def _pair_log_area_numba(
+    pqi: np.ndarray, ptl: np.ndarray, qn: np.ndarray,
+    N_db: float, n_t: int, K_cur: float, inv_h: float, is_protein: bool,
+) -> np.ndarray:
+    P = pqi.shape[0]
+    out = np.empty(P, dtype=np.float64)
+    n_str = 1.0 if is_protein else 2.0
+    for k in prange(P):
+        ql = qn[pqi[k]]
+        L_fr = max(1.0, ql if is_protein else (ql / 3.0))
+        lh = max(0.0, math.log(max(1.0, K_cur * (n_str * L_fr) * N_db)) * inv_h)
+        lq_e = n_str * _smooth_eff_len(L_fr, lh) * float(n_t)
+        lt_e = _smooth_eff_len(max(1.0, ptl[k]), lh)
+        out[k] = math.log(max(1e-12, lq_e * lt_e))
+    return out
+
+
 class EValueCalibrator:
     """Altschul-Gish edge-corrected Gumbel EVD calibrator (robust Gumbel IQR order-statistic estimator)."""
 
@@ -453,28 +524,64 @@ class EValueCalibrator:
         self, null_max_scores: np.ndarray, q_nt_lens: np.ndarray,
         db_total_aa: int, db_n_targets: int = 100, is_protein: bool = False,
     ) -> "EValueCalibrator":
-        """Exact Gumbel Interquartile Range (Q25/Q50/Q75) order-statistic estimator.
-        Uses 100% of null draws without post-hoc tail trimming (25% breakdown point against rare
-        coincidental structural folds in unlabelled protein collections).
+        """Exact Gumbel upper-quantile (Q50/Q90) order-statistic estimator.
+        Uses 100% of null draws without post-hoc tail trimming; anchoring lambda on Q50/Q90
+        avoids left-tail censoring distortion while keeping a 10% right-tail breakdown point.
         """
         s = np.asarray(null_max_scores, dtype=np.float64)
         qn = np.asarray(q_nt_lens, dtype=np.float64)
-        y25 = -math.log(-math.log(0.25))
         y50 = -math.log(-math.log(0.50))
-        y75 = -math.log(-math.log(0.75))
-        dy = y75 - y25  # ln(ln(4) / ln(4/3)) = 1.5725339...
-        lam = max(0.15, min(1.50, self.lam0))
-        K_cur = max(1e-8, self.K0)
-        for _ in range(12):
+        y90 = -math.log(-math.log(0.90))
+        dy = y90 - y50  # ln(ln(2) / ln(10/9)) = 1.8838624...
+        lam = max(0.08, min(1.50, self.lam0))
+        K_cur = max(1e-10, self.K0)
+        for _ in range(16):
             areas = np.array([
                 edge_corrected_area(float(ql), float(db_total_aa), db_n_targets, K_cur, self.h_entropy, is_protein)
                 for ql in qn
             ], dtype=np.float64)
             u = s - np.log(np.maximum(1.0, areas)) / lam
-            q25, q50, q75 = np.quantile(u, [0.25, 0.50, 0.75])
-            lam = max(0.15, min(1.50, dy / max(1e-6, float(q75 - q25))))
+            q50, q90 = np.quantile(u, [0.50, 0.90])
+            lam = max(0.08, min(1.50, dy / max(1e-6, float(q90 - q50))))
             mu_u = float(q50) - y50 / lam
             K_cur = math.exp(lam * mu_u)
+        self.lam0 = float(lam)
+        self.K0 = float(K_cur)
+        return self
+
+    def fit_from_null_pairs_per_target(
+        self, n_queries: int, pair_qi: np.ndarray, pair_z: np.ndarray, pair_tlen: np.ndarray,
+        q_nt_lens: np.ndarray, db_total_aa: int, db_n_targets: int, is_protein: bool = False,
+    ) -> "EValueCalibrator":
+        """Exact untrimmed Gumbel upper-quantile (Q50/Q90) estimator for per-target Bonferroni E-values."""
+        Nq = int(n_queries)
+        if Nq <= 0 or len(pair_qi) == 0:
+            return self
+        pqi = np.ascontiguousarray(pair_qi, dtype=np.int64)
+        pz = np.ascontiguousarray(pair_z, dtype=np.float64)
+        ptl = np.ascontiguousarray(pair_tlen, dtype=np.float64)
+        qn = np.ascontiguousarray(q_nt_lens, dtype=np.float64)
+        n_t = max(1, int(db_n_targets))
+        N_db = max(1.0, float(db_total_aa))
+        inv_h = 1.0 / max(1e-6, self.h_entropy)
+        y50 = -math.log(-math.log(0.50))
+        dy = -math.log(-math.log(0.90)) - y50
+        lam = max(0.08, min(1.50, self.lam0))
+        K_cur = max(1e-10, self.K0)
+        for _ in range(16):
+            log_area = _pair_log_area_numba(pqi, ptl, qn, N_db, n_t, K_cur, inv_h, is_protein)
+            cand_u = pz - log_area / lam
+            u = np.full(Nq, -np.inf, dtype=np.float64)
+            np.maximum.at(u, pqi, cand_u)
+            no_hit = ~np.isfinite(u)
+            if np.any(no_hit):
+                u[no_hit] = np.array([
+                    -math.log(max(1.0, edge_corrected_area(float(qn[i]), N_db, n_t, K_cur, self.h_entropy, is_protein))) / lam
+                    for i in np.nonzero(no_hit)[0]
+                ], dtype=np.float64)
+            q50, q90 = np.quantile(u, [0.50, 0.90])
+            lam = max(0.08, min(1.50, dy / max(1e-6, float(q90 - q50))))
+            K_cur = math.exp(lam * (float(q50) - y50 / lam))
         self.lam0 = float(lam)
         self.K0 = float(K_cur)
         return self
@@ -497,7 +604,7 @@ class EValueCalibrator:
                 for i in range(len(s_sub))
             ], dtype=np.float64)
             best_ll = -1e30
-            for lam in np.linspace(0.30, 1.50, 121):
+            for lam in np.linspace(0.10, 1.50, 141):
                 z = areas * np.exp(-lam * s_sub)
                 K_hat = float(len(s_sub)) / max(1e-30, float(np.sum(z)))
                 ll = float(np.sum(np.log(max(1e-30, K_hat * lam)) + np.log(areas) - lam * s_sub - K_hat * z))
@@ -521,7 +628,7 @@ class EValueCalibrator:
         mu_rev = self.expected_null_median(float(q_nt_len), float(t_aa_len), is_protein)
         delta_rev = max(0.0, rev_score - mu_rev)
         score_corr = max(0.0, raw_score - delta_rev)
-        area = edge_corrected_area(float(q_nt_len), float(db_total_aa), db_n_targets, self.K0, self.h_entropy, is_protein)
+        area = pair_edge_corrected_area(float(q_nt_len), float(t_aa_len), float(db_total_aa), db_n_targets, self.K0, self.h_entropy, is_protein)
         ex = lam_final * score_corr
         ev = 0.0 if ex > 700.0 else (self.K0 * area * math.exp(-ex))
         bitscore = (ex - math.log(max(1e-30, self.K0))) / math.log(2.0)
@@ -699,7 +806,7 @@ def score_survivors_batch_numba(
         sc_e_c = max(0.0, float(sc_evo[k]) - max(0.0, float(rev_evo_s[ii]) - mu_re))
         le_f = min(lam_e * inv_sq, lam_e * yr)
         ex_e = le_f * sc_e_c
-        ev_e = 0.0 if ex_e > 700.0 else (bonf * K_e * areas_e[qi] * math.exp(-ex_e))
+        ev_e = 0.0 if ex_e > 700.0 else (bonf * K_e * areas_e[k] * math.exp(-ex_e))
         b_e = max(0.0, (ex_e - log_Ke) * inv_ln2 - bit_pen)
 
         if use_joint:
@@ -709,7 +816,7 @@ def score_survivors_batch_numba(
             sc_j_c = max(0.0, float(sc_jnt[k]) - max(0.0, float(rev_jnt_s[ii]) - mu_rj))
             lj_f = min(lam_j * inv_sq, lam_j * min(yr, y3))
             ex_j = lj_f * sc_j_c
-            ev_j = 0.0 if ex_j > 700.0 else (bonf * K_j * areas_j[qi] * math.exp(-ex_j))
+            ev_j = 0.0 if ex_j > 700.0 else (bonf * K_j * areas_j[k] * math.exp(-ex_j))
             b_j = max(0.0, (ex_j - log_Kj) * inv_ln2 - bit_pen)
             if ev_j < ev_e or (ev_j == ev_e and b_j > b_e):
                 out_ev[ii] = ev_j; out_bits[ii] = b_j; out_ch_j[ii] = 1
