@@ -526,6 +526,9 @@ def tblastn(
     s_len_map = {nm: len(seq) for nm, seq in s_recs}
     n_subj_nt = sum(len(seq) for _, seq in s_recs)
     n_subj_seqs = max(1, len(s_recs))
+    # Both strands of each nucleotide subject contribute translated residues and independent sequence ends
+    n_subj_aa = float(n_subj_nt) * (2.0 / 3.0)
+    n_subj_strands = 2 * n_subj_seqs
 
     def _run_with_qidx(q_idx: ParallaxIndex):
         cal_e = models.cal_evo
@@ -539,7 +542,7 @@ def tblastn(
             for sl_v in s_ext:
                 for ql_v in q_ext:
                     a_bx_c = pair_edge_corrected_area(sl_v, ql_v, float(q_idx.total_aa), q_idx.n_targets, cal_c.K0, cal_c.h_entropy, False)
-                    a_tn_c = pair_edge_corrected_area(ql_v, sl_v * (2.0 / 3.0), float(n_subj_nt) * (2.0 / 3.0), n_subj_seqs, cal_c.K0, cal_c.h_entropy, True)
+                    a_tn_c = pair_edge_corrected_area(ql_v, sl_v / 3.0, n_subj_aa, n_subj_strands, cal_c.K0, cal_c.h_entropy, True)
                     max_ratio = max(max_ratio, a_bx_c / max(1.0, a_tn_c))
         inner_ev = min(1e9, evalue * max(1.1, max_ratio * 1.2))
         inner_max_t = max(max_target_seqs, min(q_idx.n_targets, 5000))
@@ -554,7 +557,7 @@ def tblastn(
             s_id, q_id = c[0], c[1]
             ev_raw = float(c[10]); bits = float(c[11])
             ql = q_len_map.get(q_id, 100); sl = s_len_map.get(s_id, 1000)
-            a_tn = pair_edge_corrected_area(float(ql), float(sl) * (2.0 / 3.0), float(n_subj_nt) * (2.0 / 3.0), n_subj_seqs, cal_e.K0, cal_e.h_entropy, True)
+            a_tn = pair_edge_corrected_area(float(ql), float(sl) / 3.0, n_subj_aa, n_subj_strands, cal_e.K0, cal_e.h_entropy, True)
             a_bx = pair_edge_corrected_area(float(sl), float(ql), float(q_idx.total_aa), q_idx.n_targets, cal_e.K0, cal_e.h_entropy, False)
             ev_adj = ev_raw * (a_tn / max(1.0, a_bx))
             if ev_adj <= evalue:
