@@ -69,7 +69,20 @@ class ParallaxESM3Di(nn.Module):
     def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, need_pssm: bool = True):
         h = self.backbone(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
         h_res = h[:, 1:-1, :]
-        l3 = self.head_3di(h_res.transpose(1, 2)).transpose(1, 2)
+        # Right-padded layout is [<cls>, L residues, <eos>, <pad>...]; shifting attention_mask
+        # by 2 gives 1 on the L real residues and 0 on <eos>/<pad> so Conv1d zero-pads C-termini.
+        x = h_res.transpose(1, 2)
+        if attention_mask is not None:
+            res_mask = attention_mask[:, 2:].to(device=h_res.device, dtype=h_res.dtype).unsqueeze(1)
+            x = x * res_mask
+            n_layers = len(self.head_3di)
+            for idx, mod in enumerate(self.head_3di):
+                x = mod(x)
+                if idx + 1 < n_layers:
+                    x = x * res_mask
+        else:
+            x = self.head_3di(x)
+        l3 = x.transpose(1, 2)
         pssm = self.head_pssm(h_res) if need_pssm else None
         return pssm, l3, h_res
 
